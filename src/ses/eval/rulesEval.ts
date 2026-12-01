@@ -5385,6 +5385,19 @@ async function salesListRound2Checks(): Promise<void> {
     tabOf('A.B', ['スキルシートA.B', 'スキルシート_A.B']) === 'スキルシート_A.B');
   check('スキルシートのタブ: 別の要員の名前を含むタブ・正規表現の特殊文字の読み替え・名前の無いタブは一致しない',
     tabOf('A.B', ['スキルシート_A.BC']) === null && tabOf('A.B', ['スキルシートAxB']) === null && tabOf('A.B', ['スキルシート一覧']) === null);
+  const people = ['A.B', 'C.D', 'E.F'];
+  check('スキルシートのタブ: イニシャルの順が逆のタブ（A.B の分が「スキルシート_B.A」）も、要員リストの名前を渡せば拾う',
+    tabOf('A.B', ['要員', 'スキルシート_B.A', 'スキルシート_C.D'], people) === 'スキルシート_B.A' && tabOf('A.B', ['スキルシートＢ・Ａ'], people) === 'スキルシートＢ・Ａ');
+  check('スキルシートのタブ: 名前を渡さないとき・正しいタブがあるときは今までどおり（逆順のタブは使わない）',
+    tabOf('A.B', ['スキルシート_B.A']) === null && tabOf('A.B', ['スキルシート_B.A', 'スキルシート_A.B'], people) === 'スキルシート_A.B');
+  check('スキルシートのタブ: 逆順の名前の要員が要員リストにいる・逆順のタブが2つある・同じ文字の名前（A.A）なら拾わない',
+    tabOf('A.B', ['スキルシート_B.A'], ['A.B', 'B.A']) === null && tabOf('A.B', ['スキルシート_B.A', 'スキルシートB.A'], people) === null &&
+      tabOf('A.A', ['スキルシート_A.A2'], ['A.A']) === null);
+  const reversedGid = rosterEngineersFromValues({
+    spreadsheetId: 'sheet_x', rows: [['状況', '名前', '稼働開始時期', 'サマリ'], ['営業中', 'A.B', '即日', '■スキル：Java'], ['営業終了', 'C.D', '', '']],
+    gidOf: new Map([['要員', 1], ['スキルシート_B.A', 4343]]), sheetTexts: new Map(),
+  }, new Date('2026-10-04T00:00:00Z'));
+  check('要員リスト: イニシャルの順が逆のスキルシートのタブでもリンク（#gid）が入る', (reversedGid[0]?.skillSheetUrl ?? '').endsWith('#gid=4343'), reversedGid[0]?.skillSheetUrl);
   const tabGid = rosterEngineersFromValues({
     spreadsheetId: 'sheet_x', rows: [['状況', '名前', '稼働開始時期', 'サマリ'], ['営業中', 'A.B', '即日', '■スキル：Java']],
     gidOf: new Map([['要員', 1], ['スキルシートA.B', 4242]]), sheetTexts: new Map(),

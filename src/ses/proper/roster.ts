@@ -192,16 +192,49 @@ export function scrubRosterName(text: string, name: string): string {
   return out;
 }
 
-// 人がタブ名を付けるため、区切りの揺れ（無し・全角＿・空白・-）と前後の空白は許す。完全一致のタブがあれば常にそれを使う
-export function skillSheetTabOf(name: string, titles: Iterable<string>): string | null {
+// 人がタブ名を付けるため、区切りの揺れ（無し・全角＿・空白・-）と前後の空白は許す。完全一致のタブがあれば常にそれを使う。
+// others（要員リストの全員の名前）を渡せば、イニシャルの順が逆のタブも拾う
+export function skillSheetTabOf(name: string, titles: Iterable<string>, others?: string[]): string | null {
   const n = name.trim();
   if (!n) return null;
   const all = [...titles];
   const exact = `${SKILL_SHEET_TAB_PREFIX}${name}`;
   if (all.includes(exact)) return exact;
+  const loose = looseSkillSheetTab(n);
+  const found = all.find((t) => loose.test(t.trim()));
+  if (found !== undefined || !others) return found ?? null;
+  // イニシャルの順が逆のタブ（T.K の分が「スキルシート_K.T」）。要員リストの他の名前に当たらず、候補が1つだけのときに限る
+  const key = initialsKey(n);
+  if (key.length < 2) return null;
+  const reversed = [...key].reverse().join('');
+  if (reversed === key) return null;
+  const claimed = others.map((o) => o.trim()).filter((o) => o && o !== n);
+  if (claimed.some((o) => initialsKey(o) === reversed)) return null;
+  const prefix = SKILL_SHEET_TAB_PREFIX.replace(/_$/, '');
+  const hits = all.filter((t) => {
+    const title = t.trim();
+    if (!title.startsWith(prefix) || claimed.some((o) => looseSkillSheetTab(o).test(title))) return false;
+    return initialsKey(title.slice(prefix.length)) === reversed;
+  });
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function looseSkillSheetTab(name: string): RegExp {
   const esc = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`^${esc(SKILL_SHEET_TAB_PREFIX.replace(/_$/, ''))}[_＿\\-\\s]*${esc(n)}$`);
-  return all.find((t) => re.test(t.trim())) ?? null;
+  return new RegExp(`^${esc(SKILL_SHEET_TAB_PREFIX.replace(/_$/, ''))}[_＿\\-\\s]*${esc(name.trim())}$`);
+}
+
+// イニシャルの文字だけ（全角・区切り・大小を揃える）。「T.K」「Ｔ・Ｋ」「t k」は同じ TK
+function initialsKey(v: string): string {
+  return v.normalize('NFKC').replace(/[^A-Za-z]/g, '').toUpperCase();
+}
+
+// 要員リストのすべての名前（状況を問わない）。タブの取り違えを避けるため、イニシャルの順が逆のタブの照合で使う
+export function rosterNames(rows: string[][]): string[] {
+  const at = rosterHeaderAt(rows);
+  if (at < 0) return [];
+  const i = rows[at].indexOf('名前');
+  return rows.slice(at + 1).map((r) => (r[i] ?? '').trim()).filter(Boolean);
 }
 
 export function rosterEngineersFromValues(input: RosterInput, now = new Date()): ProperEngineer[] {
@@ -212,12 +245,13 @@ export function rosterEngineersFromValues(input: RosterInput, now = new Date()):
   const h = rows[headerAt];
   const col = (name: string) => h.indexOf(name);
   const out: ProperEngineer[] = [];
+  const allNames = rosterNames(rows);
   for (const r of rows.slice(headerAt + 1)) {
     const name = (r[col('名前')] ?? '').trim();
     if (!name || (r[col('状況')] ?? '').trim() !== ROSTER_ACTIVE_STATUS) continue;
     const s = parseRosterSummary(r[col('サマリ')] ?? '');
     const skills = normalizeSkills(s.skills);
-    const tab = skillSheetTabOf(name, gidOf.keys());
+    const tab = skillSheetTabOf(name, gidOf.keys(), allNames);
     const text = scrubRosterName(input.sheetTexts.get(name) ?? '', name);
     const level = mergeLevels(input.levels?.get(name) ?? null, summaryLevel(s));
     const available = (r[col('稼働開始時期')] ?? '').trim();
@@ -270,9 +304,12 @@ export async function loadRosterEngineers(now = new Date()): Promise<ProperEngin
   const sheetTexts = new Map<string, string>();
   const levels = new Map<string, EngineerLevel | null>();
   let sheetFailures = 0;
+  const allNames = rosterNames(rows);
+  let reversedTabs = 0;
   for (const name of activeRosterNames(rows)) {
-    const tab = skillSheetTabOf(name, gidOf.keys());
+    const tab = skillSheetTabOf(name, gidOf.keys(), allNames);
     if (tab === null) continue;
+    if (skillSheetTabOf(name, gidOf.keys()) === null) reversedTabs += 1;
     try {
       const text = skillSheetText(await tabValues(sheets, id, tab));
       sheetTexts.set(name, text);
@@ -282,6 +319,7 @@ export async function loadRosterEngineers(now = new Date()): Promise<ProperEngin
       console.warn(`要員リスト: スキルシートのタブを読めませんでした（サマリの内容だけで照合します）: ${safeErr(err)}`);
     }
   }
+  if (reversedTabs > 0) console.warn(`要員リスト: スキルシートのタブ名のイニシャルが名前と逆の要員${reversedTabs}名は、そのタブを読みました（タブ名を直すと確実です）`);
   const out = rosterEngineersFromValues({ spreadsheetId: id, rows, gidOf, sheetTexts, levels }, now);
   console.log(`要員リスト: 営業中${out.length}名を読みました${sheetFailures > 0 ? `（スキルシートのタブを読めなかった要員${sheetFailures}名）` : ''}`);
   return out;
