@@ -176,8 +176,12 @@ function priorityOf(c: ProperCandidate, rules: { highRate: boolean; basicDesign:
 }
 
 // 優先度の文言（「C 要確認」等）が営業リストに載せる下限（SALES_MIN_PRIORITY）より低いか。読めない文言は低いとみなさない
+function priorityRank(label: string): number {
+  return 'abcd'.indexOf(String(label ?? '').trim().charAt(0).toLowerCase());
+}
+
 export function belowMinPriority(label: string): boolean {
-  const rank = 'abcd'.indexOf(String(label ?? '').trim().charAt(0).toLowerCase());
+  const rank = priorityRank(label);
   return rank >= 0 && rank > 'abcd'.indexOf(salesMinPriority());
 }
 
@@ -632,6 +636,7 @@ export interface SalesUpdatePlan {
   rekeyed: number; // 案件IDが変わっても同じメールの行とみなして引き継いだ行数（試運転から本番への切り替え）
   belowMin: number; // 優先度が下限（SALES_MIN_PRIORITY）より低く、載せなかった候補の数
   keptRecent: number; // 候補から外れたが、追加から SALES_KEEP_HOURS 時間以内のため残した行数
+  resendKept: number; // 再送の判定が今の行より低い（同じ優先度なら古いメール）ため、今の行のまま残した行数
   rows: Row[]; // 書いた後のシートの並び（要員のタブ・件数用）
 }
 
@@ -706,24 +711,9 @@ export function planSalesUpdate(
   // 下限より低い候補は「候補でない」扱い（新しい行にせず、既存の行は候補から外れた行と同じ規則で消す／残す）
   const split = splitByMinPriority(fresh);
   fresh = split.kept;
-  const belowIds = new Set(split.below.flatMap((r) => [String(r[COL['ID']]), canonical(String(r[COL['ID']]))]));
-  // 要員＋案件名の照合は、下限より低い候補のメールが行のメール以上に新しいときだけ（古い再送の判定で新しい行を消さない）
-  const belowLatest = new Map<string, number>();
-  for (const r of split.below) {
-    const k = legacyKey(String(r[COL['要員']]), String(r[COL['案件名']]));
-    const t = parseJstLabel(String(r[COL['受信日時']] ?? ''));
-    const old = belowLatest.get(k);
-    belowLatest.set(k, old === undefined ? t : Math.max(old, t)); // 読めない時刻は NaN のまま残る（Math.max は NaN を返す）
-  }
-  const belowByKey = (prev: Row) => {
-    const latest = belowLatest.get(legacyKey(String(prev[COL['要員']]), String(prev[COL['案件名']])));
-    if (latest === undefined) return false;
-    const at = parseJstLabel(String(prev[COL['受信日時']] ?? ''));
-    return Number.isNaN(latest) || Number.isNaN(at) || latest >= at;
-  };
-  const demoted = (prev: Row) =>
-    belowMinPriority(String(prev[COL['優先度']])) || belowIds.has(String(prev[COL['ID']]).trim()) || belowIds.has(canonical(String(prev[COL['ID']]).trim())) ||
-    belowByKey(prev);
+  // 再送（別のメール）の判定が下限より低くても、今ある行は下げない。同じメールの判定し直し（同じID）だけ下げる
+  const belowIds = new Set(split.below.map((r) => String(r[COL['ID']])));
+  const demoted = (prev: Row) => belowMinPriority(String(prev[COL['優先度']])) || belowIds.has(String(prev[COL['ID']]).trim());
   // 追加から間もない行は、候補から外れても残す（募集終了・下限より低い行・要員が営業中でない行は除く。募集終了は eligible が先に片付ける）
   const recentKeep = (id: string, prev: Row) =>
     addedWithinHours(prev[COL['追加日時']], opts.addedAt, opts.keepHours ?? 0) && !demoted(prev) && Boolean(opts.engineerActive?.(id, prev));
@@ -767,6 +757,21 @@ export function planSalesUpdate(
   const endedRows: Row[] = [];
   const rows: Row[] = [];
   let keptRecent = 0;
+  let resendKept = 0;
+  // 再送（別のメール）に引き当たった行は、優先度が上がれば切り替え、同じなら新しいメールを使い、下がるなら今の行のまま残す
+  const resendIsWorse = (prev: Row, next: Row, nextId: string): boolean => {
+    if (nextId === String(prev[COL['ID']]).trim()) return false;
+    const a = mailRefOfRow(prev);
+    const b = mailRefOfRow(next);
+    if (a && b && sameMail(a, b)) return false;
+    const was = priorityRank(String(prev[COL['優先度']]));
+    const now = priorityRank(String(next[COL['優先度']]));
+    if (was < 0 || now < 0) return false;
+    if (now !== was) return now > was;
+    const prevAt = parseJstLabel(String(prev[COL['受信日時']] ?? ''));
+    const nextAt = parseJstLabel(String(next[COL['受信日時']] ?? ''));
+    return !Number.isNaN(prevAt) && !Number.isNaN(nextAt) && nextAt < prevAt;
+  };
   // 募集終了の案件の行は、営業の入力が無ければ控えへ移す（入力がある行は通常の扱いで残る）
   const eligible = (prev: Row) => {
     const id = String(prev[COL['ID']]).trim();
@@ -824,7 +829,10 @@ export function planSalesUpdate(
       return;
     }
     const match = matchOf.get(i);
-    if (match) {
+    if (match && resendIsWorse(prev, freshById.get(match) as Row, match)) {
+      resendKept += 1;
+      rows.push(prev);
+    } else if (match) {
       const next = [...(freshById.get(match) as Row)];
       next[COL['No']] = prev[COL['No']];
       next[COL['追加日時']] = prev[COL['追加日時']];
@@ -881,6 +889,7 @@ export function planSalesUpdate(
     rekeyed,
     belowMin: split.below.length,
     keptRecent,
+    resendKept,
     rows: [...rows, ...appends],
   };
 }
@@ -1400,10 +1409,10 @@ export async function writeSalesList(
     if (p) return { plan: p, rows: p.rows, closedRows: p.closedRows };
     const w = withoutClosed(values);
     // 全体を書き直す経路も同じく、下限より低い候補は載せず、その行は残さない
-    const lowIds = new Set(below.flatMap((r) => [String(r[COL['ID']]), canonical(String(r[COL['ID']]))]));
+    const lowIds = new Set(below.map((r) => String(r[COL['ID']])));
     const endedNow = new Set([...closedState.endedRowIds, ...w.closedRows.filter((r) => String(r[COL['見送り理由']]).trim() === SALES_ENDED_REASON).map((r) => String(r[COL['ID']]).trim())].map((id) => projectIdOf(canonical(id))).filter(Boolean));
     const keep = (id: string, prev: Row) =>
-      !lowIds.has(id) && !lowIds.has(canonical(id)) && !belowMinPriority(String(prev[COL['優先度']])) &&
+      !lowIds.has(id) && !belowMinPriority(String(prev[COL['優先度']])) &&
       (stillOpen(id, prev) || (addedWithinHours(prev[COL['追加日時']], addedAt, keepHours) && engineerActive(id, prev) && !endedNow.has(projectIdOf(canonical(id)))));
     return { plan: null, rows: mergeSalesRows(splitByMinPriority(w.fresh).kept, w.kept, legacy, keep, canonical, addedAt), closedRows: w.closedRows };
   };
@@ -1412,6 +1421,7 @@ export async function writeSalesList(
   let plan = planned.plan;
   let rows = planned.rows;
   if ((plan?.rekeyed ?? 0) > 0) console.log(`営業リスト: ID の付け替え${plan?.rekeyed}行`);
+  if ((plan?.resendKept ?? 0) > 0) console.log(`営業リスト: 再送の判定が今の行より低いため据え置き${plan?.resendKept}行`);
 
   // 要員のタブ: 行のある要員の分を揃え、いなくなった要員のタブ（バッチが作ったものだけ）を消す
   // 候補が0件の要員（いま営業している要員）にもタブを作る

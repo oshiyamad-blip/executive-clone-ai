@@ -7231,7 +7231,27 @@ function salesKeepChecks(): void {
   const olderBelow = belowPlan(new Date('2026-11-25T11:22:00+09:00'));
   const newerBelow = belowPlan(new Date('2026-11-25T17:30:00+09:00'));
   check('下限より低い候補が同じ要員＋案件名でも、古いメールのものなら新しいメールの行を消さない', olderBelow?.deleteIds.length === 0 && kept(olderBelow).join() === belowRow[col('ID')], show(olderBelow));
-  check('下限より低い候補のメールが行のメールより新しければ、要員＋案件名の照合で今までどおり行を下げる（消す）', newerBelow?.deleteIds.join() === belowRow[col('ID')], show(newerBelow));
+  check('下限より低い再送（別のメール）が行のメールより新しくても、今ある行は消さずに残す', newerBelow?.deleteIds.length === 0 && kept(newerBelow).join() === belowRow[col('ID')], show(newerBelow));
+  const sameIdBelow = planSalesUpdate([belowCand(belowRow[col('ID')], new Date('2026-11-25T16:42:00+09:00'))], [header, belowRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00', keepHours: 48, engineerActive: () => true });
+  check('同じメール（同じID）の判定し直しで下限より低くなった行は、今までどおり下げる（消す）', sameIdBelow?.deleteIds.join() === belowRow[col('ID')], show(sameIdBelow));
+  // 再送の切り替え: 優先度が上がれば切り替え、同じなら新しいメール、下がるなら今の行のまま
+  const resendRow = sheetRow('ownmatch_a_proj_0000000m', { 案件名: '再送の案件', 優先度: 'B 通常', 受信日時: '2026/11/25 16:42', 追加日時: '2026/11/25 17:00' });
+  const resendPlan = (label: string, recv: Date) => planSalesUpdate([belowCand('ownmatch_a_proj_0000000n', recv).map((v, i) => (i === col('優先度') ? label : v))], [header, resendRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00', keepHours: 48, engineerActive: () => true });
+  const later = new Date('2026-11-25T17:30:00+09:00');
+  const earlier = new Date('2026-11-25T11:22:00+09:00');
+  const up = resendPlan('A 優先', later);
+  check('再送の判定が上がれば（B→A）その再送に切り替える', up?.updates.length === 1 && String(up.updates[0].values[col('優先度')]).startsWith('A') && up.updates[0].values[col('ID')] === 'ownmatch_a_proj_0000000n' && up.appends.length === 0, show(up));
+  const upOld = resendPlan('A 優先', earlier);
+  check('再送の判定が上がれば、メールが古くても切り替える', upOld?.updates.length === 1 && String(upOld.updates[0].values[col('優先度')]).startsWith('A'), show(upOld));
+  const same = resendPlan('B 通常', later);
+  check('再送の判定が同じなら新しいメールに切り替える', same?.updates.length === 1 && same.updates[0].values[col('ID')] === 'ownmatch_a_proj_0000000n' && same.resendKept === 0, show(same));
+  const sameOld = resendPlan('B 通常', earlier);
+  check('再送の判定が同じでもメールが古ければ今の行のまま（書き換えない・足さない）', sameOld?.updates.length === 0 && sameOld.appends.length === 0 && sameOld.deleteIds.length === 0 && sameOld.resendKept === 1 && kept(sameOld).join() === resendRow[col('ID')], show(sameOld));
+  const aRow = sheetRow('ownmatch_a_proj_0000000m', { 案件名: '再送の案件', 優先度: 'A 優先', 受信日時: '2026/11/25 16:42', 追加日時: '2026/11/25 17:00' });
+  const down = planSalesUpdate([belowCand('ownmatch_a_proj_0000000n', later).map((v, i) => (i === col('優先度') ? 'B 通常' : v))], [header, aRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00', keepHours: 48, engineerActive: () => true });
+  check('再送の判定が下がれば（A→B）今の行のまま残す（書き換えない・消さない・足さない）', down?.updates.length === 0 && down.appends.length === 0 && down.deleteIds.length === 0 && down.resendKept === 1 && kept(down).join() === aRow[col('ID')], show(down));
+  const sameIdDown = planSalesUpdate([belowCand(aRow[col('ID')], new Date('2026-11-25T16:42:00+09:00')).map((v, i) => (i === col('優先度') ? 'B 通常' : v))], [header, aRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00' });
+  check('同じメール（同じID）の判定し直しで下がったときは今までどおり書き換える', sameIdDown?.updates.length === 1 && String(sameIdDown.updates[0].values[col('優先度')]).startsWith('B'), show(sameIdDown));
   check('addedWithinHours: ちょうど48時間は内、読めなければ偽、0 以下は偽', addedWithinHours('2026/10/01 08:00', '2026/10/03 08:00', 48) && !addedWithinHours('2026/10/01 08:00', '2026/10/03 08:01', 48) &&
     !addedWithinHours('x', '2026/10/03 08:00', 48) && !addedWithinHours('2026/10/01 08:00', '2026/10/01 09:00', 0));
 }
