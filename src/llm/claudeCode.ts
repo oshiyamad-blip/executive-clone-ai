@@ -164,7 +164,20 @@ async function invoke(spec: RunSpec): Promise<CliResult> {
   }
 }
 
+// 上限に達したら、この実行の残りの呼び出しは CLI を起動せずに同じエラーにする（上限が戻るまで呼んでも失敗するだけのため。
+// 失敗したメールは次の回以降に読み直される）
+let limitSeen = false;
+
+export function __resetClaudeCodeLimitForTest(): void {
+  limitSeen = false;
+}
+
 async function call(spec: RunSpec): Promise<CliResult> {
+  if (limitSeen) {
+    const err = new SubscriptionLimitError();
+    noteLlmError(err);
+    throw err;
+  }
   try {
     const res = await invoke(spec);
     const u = res.usage;
@@ -177,6 +190,7 @@ async function call(spec: RunSpec): Promise<CliResult> {
     }
     return res;
   } catch (err) {
+    if (err instanceof SubscriptionLimitError) limitSeen = true;
     noteLlmError(err);
     throw err;
   }
