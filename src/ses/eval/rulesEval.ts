@@ -35,7 +35,8 @@ import { looksLikeInjection, INJECTION_REVIEW_REASON, dataSafe } from '../inject
 import { usageCostUsd, usageCostJpy, estimateCallJpy, jpyPerUsd, cacheReadShare, uncachedModels } from '../../llm/pricing.js';
 import { supportsAdaptiveThinking, supportsEffort } from '../../llm/anthropic.js';
 import { recordLlmUsage, getLlmUsageLog } from '../../llm/usage.js';
-import { isModelUnavailableError, isCreditExhausted } from '../../llm/errors.js';
+import { isModelUnavailableError, isCreditExhausted, SubscriptionLimitError } from '../../llm/errors.js';
+import { claudeCodeJson, claudeCodeJsonWithDocuments } from '../../llm/claudeCode.js';
 import { handoffEnabled, salesMinPriority } from '../config.js';
 import { parseHandoff, handoffRows, decideApiRun, formatJst, type HandoffState } from '../handoff.js';
 import { trialCheck, trialRows } from '../trial/handoff.js';
@@ -6430,6 +6431,7 @@ async function main(): Promise<void> {
     externalMatchChecks();
     fillAgentChecks();
     stationCommuteChecks();
+    await claudeCodeChecks();
   } finally {
     setDemoOverride(null);
   }
@@ -7679,4 +7681,80 @@ function stationCommuteChecks(): void {
     dist.skippedByCommute === 7 && dist.measured === 4 && dist.unmeasured === 3 &&
       dist.buckets['〜20km'] === 1 && dist.buckets['20〜30km'] === 1 && dist.buckets['30〜40km'] === 1 && dist.buckets['40km〜'] === 1 && dist.allRated.measured === 5 && dist.allRated.buckets['〜20km'] === 2, show(dist));
   check('ラベル評価: 距離を出せない理由を出力に書く', dist.note.includes('フルリモート') && dist.note.includes('駅の表に無い'));
+}
+
+// LLM_PROVIDER=claude-code: 偽の claude（node スクリプト）で、引数・環境変数・結果の扱いを確かめる（実際の CLI・ネットワークは使わない）
+async function claudeCodeChecks(): Promise<void> {
+  const { mkdtemp, writeFile, readFile, chmod, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'fake-claude-'));
+  const bin = join(dir, 'claude');
+  const dump = join(dir, 'dump.json');
+  const modeFile = join(dir, 'mode.txt'); // 子プロセスには許可リスト外の環境変数が渡らないため、動作の切替はファイルで行う
+  const script = `#!/usr/bin/env node
+const fs = require('fs');
+const mode = fs.existsSync(${JSON.stringify(modeFile)}) ? fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8') : '';
+let input = '';
+process.stdin.on('data', (c) => (input += c));
+process.stdin.on('end', () => {
+  const files = fs.readdirSync('.').filter((f) => f.endsWith('.pdf'));
+  fs.writeFileSync(${JSON.stringify(dump)}, JSON.stringify({ args: process.argv.slice(2), env: process.env, input, files }));
+  const usage = { input_tokens: 10, output_tokens: 5 };
+  let out;
+  if (mode === 'limit') out = { is_error: true, subtype: 'success', result: 'Claude AI usage limit reached|1700000000', usage };
+  else if (mode === 'nostruct') out = { is_error: false, result: 'x', usage };
+  else out = { is_error: false, result: 'x', structured_output: { ok: true }, usage };
+  process.stdout.write(JSON.stringify(out));
+});
+`;
+  await writeFile(bin, script);
+  await chmod(bin, 0o755);
+  const saved = { bin: process.env.CLAUDE_CODE_BIN, key: process.env.ANTHROPIC_API_KEY, tok: process.env.CLAUDE_CODE_OAUTH_TOKEN };
+  process.env.CLAUDE_CODE_BIN = bin;
+  process.env.ANTHROPIC_API_KEY = 'dummy-api-key';
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = 'dummy-oauth-token';
+  const read = async () => JSON.parse(await readFile(dump, 'utf8')) as { args: string[]; env: Record<string, string>; input: string; files: string[] };
+  const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
+  try {
+    await writeFile(modeFile, 'ok');
+    const out = await claudeCodeJson('システム', 'ユーザー', schema, 1000, { model: 'm-test', maxRetries: 0 });
+    const d = await read();
+    check('claude-code: structured_output を返し、引数に -p・--output-format json・--model・--json-schema があり --bare は無い',
+      JSON.stringify(out) === '{"ok":true}' && d.args.includes('-p') && d.args[d.args.indexOf('--output-format') + 1] === 'json' &&
+        d.args[d.args.indexOf('--model') + 1] === 'm-test' && d.args.includes('--json-schema') && !d.args.includes('--bare') && d.input === 'ユーザー', show(d.args));
+    check('claude-code: 子プロセスに ANTHROPIC_API_KEY を渡さず CLAUDE_CODE_OAUTH_TOKEN は渡す',
+      d.env.ANTHROPIC_API_KEY === undefined && d.env.CLAUDE_CODE_OAUTH_TOKEN === 'dummy-oauth-token');
+    check('claude-code: 使用量を記録する', getLlmUsageLog().some((u) => u.model === 'm-test' && u.inputTokens === 10 && u.outputTokens === 5));
+
+    await claudeCodeJsonWithDocuments('s', 'u', schema, [{ mediaType: 'application/pdf', dataBase64: Buffer.from('%PDF-test').toString('base64') }], 1000, { maxRetries: 0 });
+    const dd = await read();
+    check('claude-code: PDF を doc1.pdf として置き、Read だけを許可して本文に載せる',
+      dd.files.includes('doc1.pdf') && dd.args[dd.args.indexOf('--tools') + 1] === 'Read' && dd.args.includes('Read(./doc1.pdf)') && dd.input.includes('doc1.pdf'), show(dd.args));
+
+    await writeFile(modeFile, 'limit');
+    let limitErr: unknown;
+    try {
+      await claudeCodeJson('s', 'u', schema, 1000, { maxRetries: 0 });
+    } catch (e) {
+      limitErr = e;
+    }
+    check('claude-code: 利用上限のエラーは SubscriptionLimitError（固定文言）で、残高切れ扱いになる',
+      limitErr instanceof SubscriptionLimitError && isCreditExhausted(limitErr) && !String((limitErr as Error).message).includes('1700000000'));
+
+    await writeFile(modeFile, 'nostruct');
+    let schemaErr: unknown;
+    try {
+      await claudeCodeJson('s', 'u', schema, 1000, { maxRetries: 0 });
+    } catch (e) {
+      schemaErr = e;
+    }
+    check('claude-code: structured_output が無ければ LlmOutputError(schema)', schemaErr instanceof LlmOutputError && schemaErr.problem === 'schema');
+  } finally {
+    for (const [k, v] of [['CLAUDE_CODE_BIN', saved.bin], ['ANTHROPIC_API_KEY', saved.key], ['CLAUDE_CODE_OAUTH_TOKEN', saved.tok]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
 }

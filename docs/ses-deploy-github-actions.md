@@ -78,6 +78,17 @@
 4. **API Keys → Create Key** でキーを作り、表示された `sk-ant-…` をコピーします（**一度しか表示されません**）
 5. 要員情報は個人情報のため、**ゼロデータリテンション（ZDR）** の利用を Anthropic の営業窓口に相談することを推奨します
 
+#### サブスクで動かす（LLM_PROVIDER=claude-code）
+
+API の残高を使わず、Claude のサブスクリプションで動かせます（Claude Code CLI を `claude -p` で呼びます）。
+
+1. サブスクにログインしたパソコンで `claude setup-token` を実行し、表示されたトークンをコピーします
+2. Environment「production」の Secrets に `CLAUDE_CODE_OAUTH_TOKEN` を登録します
+3. Variables に `LLM_PROVIDER` = `claude-code` を登録します（このとき `ANTHROPIC_API_KEY` は不要で、バッチも CLI に渡しません）
+
+- トークンの有効期間は1年で、作った人のサブスクに紐づきます（期限前に作り直して差し替えてください）
+- 使用量はそのサブスクの5時間・週次の上限を共有します。上限に達すると、API の残高切れと同じように試運転へ引き継ぎます
+
 ### 2-2. Google Cloud のサービスアカウント（Workspace の管理者権限は不要）
 
 サービスアカウントは「ロボット用のGoogleアカウント」です。**スプレッドシートやフォルダをこのアカウントのメールアドレスに共有するだけ**で
@@ -407,6 +418,7 @@ Variables は **Settings → Secrets and variables → Actions → Variables** �
 | 名前 | 例 | 必須 | 内容 |
 | --- | --- | --- | --- |
 | `ANTHROPIC_API_KEY` | `sk-ant-api03-…` | **必須** | 2-1 の API キー |
+| `CLAUDE_CODE_OAUTH_TOKEN` | `claude setup-token` の出力 | `LLM_PROVIDER=claude-code` の場合だけ必須 | 2-1 の「サブスクで動かす」。この場合 `ANTHROPIC_API_KEY` は不要 |
 | `SES_GOOGLE_SA_KEY_JSON` | `{"type":"service_account",…}` | **必須**（Workload Identity 連携なら不要） | 2-2 の JSON 鍵ファイルの中身を丸ごと（DWD の無い SES 専用のサービスアカウント）。以前の名前 `GOOGLE_SA_KEY_JSON` も使えます（こちらが無いときだけ） |
 | `GCP_WORKLOAD_IDENTITY_PROVIDER` / `GCP_SERVICE_ACCOUNT` | `projects/…/providers/…` / `ses-batch@…` | 推奨 | 2-2 の 5（鍵ファイルなしの認証）。両方あると JSON 鍵を渡しません |
 | `SES_GOOGLE_SA_EMAIL` | `ses-batch@<プロジェクト>.iam.gserviceaccount.com` | Workload Identity 連携なら**必須** | サービスアカウントのメール（「_指示混入」タブの保護に使う） |
@@ -468,7 +480,7 @@ Variables は **Settings → Secrets and variables → Actions → Variables** �
 | `PROPER_FOLLOW_SHORTCUTS` | `false` | 任意 | スキルシートのフォルダ内の「ファイルへのショートカット」の参照先も読むか（既定 false。4-3） |
 | `PROPER_MASTER_IN_MAIN_TENANT` | `true` | 4-4 C でなりすます場合は推奨 | 管理表「プロパー管理」をメインのテナントに置き、メインのサービスアカウントで書く |
 | `XSERVER_IMAP_PORT` / `XSERVER_SMTP_PORT` | `993` / `465` | 任意 | 通常は登録不要 |
-| `LLM_PROVIDER` / `GEMINI_MODEL` | `anthropic` | 任意 | 生成AIの切り替え（既定 anthropic） |
+| `LLM_PROVIDER` / `GEMINI_MODEL` | `anthropic` | 任意 | 生成AIの切り替え（既定 anthropic。`gemini`、サブスクで動かす `claude-code` も選べます） |
 | `SES_ALLOW_GEMINI_API` | `paid` | `gemini` を使う場合は**必須** | `LLM_PROVIDER=gemini` では、メール本文・添付・社員のスキルシートを Google AI Studio に送ります。無料枠は送った内容が品質改善や人による確認に使われ得るため、**課金を有効にしたプロジェクトで利用条件を確認したうえで** `paid` を登録します（未登録なら事前確認が ❌ で止め、バッチも始めません） |
 | `SES_NOTIFY_ALLOW_EXTERNAL` | `false` | 任意 | `true` のときだけ、`SES_NOTIFY_TO` の自社ドメイン以外の宛先にもサマリを送ります（既定では送らず、事前確認が ❌ で知らせます） |
 | `SES_RETENTION_DAYS` | `180` | 任意 | 個人データの保存期間（日。既定 180、30〜3650）。4-2 の「保存期間」を参照 |
@@ -882,7 +894,8 @@ AI の月額の目安（1ドル=160円、抽出=Claude Haiku 5.5・判定と文�
 
 | ✔ | 名前 | 必須／任意 |
 | --- | --- | --- |
-| ☐ | `ANTHROPIC_API_KEY` | 必須 |
+| ☐ | `ANTHROPIC_API_KEY` | 必須（`LLM_PROVIDER=claude-code` なら不要） |
+| ☐ | `CLAUDE_CODE_OAUTH_TOKEN` | `LLM_PROVIDER=claude-code` の場合だけ必須 |
 | ☐ | `SES_GOOGLE_SA_KEY_JSON`（または `GCP_WORKLOAD_IDENTITY_PROVIDER`・`GCP_SERVICE_ACCOUNT`・`SES_GOOGLE_SA_EMAIL`） | 必須 |
 | ☐ | `SES_DWD_PROBE_SUBJECT`（鍵ファイルを使う場合） | 必須 |
 | ☐ | `SES_ENVIRONMENT_SENTINEL` | 必須（この Environment にだけ） |

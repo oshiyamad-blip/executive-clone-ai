@@ -19,6 +19,15 @@ export class LlmOutputError extends SafeLogError {
   }
 }
 
+// Claude サブスクリプション（LLM_PROVIDER=claude-code）の利用上限（5時間・週次など）に達したことを表す。
+// 残高切れと同じく、本番バッチが試運転へ引き継ぐ判断に使う。文言は固定（CLI の出力は含めない）
+export class SubscriptionLimitError extends SafeLogError {
+  constructor() {
+    super('Claude サブスクリプションの利用上限に達しました（上限が戻るまで本番バッチは試運転に引き継ぎます）');
+    this.name = 'SubscriptionLimitError';
+  }
+}
+
 export function isTruncationError(err: unknown): boolean {
   return err instanceof LlmOutputError && err.problem === 'max_tokens';
 }
@@ -55,6 +64,7 @@ export function isModelUnavailableError(err: unknown): boolean {
 // 残高不足は 400（まれに 402）で返る。429（レート制限）・5xx・応答の形の誤りは含めない
 export function isCreditExhausted(err: unknown): boolean {
   if (err instanceof LlmOutputError) return false;
+  if (err instanceof SubscriptionLimitError) return true;
   const status = (err as { status?: unknown } | null)?.status;
   if (status !== 400 && status !== 402) return false;
   return /credit balance|billing|purchase credits/i.test(errorText(err));

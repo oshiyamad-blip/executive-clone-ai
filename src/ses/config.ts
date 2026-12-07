@@ -89,7 +89,7 @@ export function demoModeExplicit(): boolean {
   return env('DEMO_MODE') === 'true';
 }
 
-// LLMプロバイダ（anthropic | gemini）
+// LLMプロバイダ（anthropic | gemini | claude-code）
 export function llmProviderName(): string {
   return envStr('LLM_PROVIDER', 'anthropic').toLowerCase();
 }
@@ -107,6 +107,7 @@ export function geminiApiAcknowledged(): boolean {
 
 // 使用中のLLMプロバイダの鍵（Gemini は AI Studio の鍵 または Vertex AI のプロジェクト）が揃っているか
 export function llmKeyConfigured(): boolean {
+  if (llmProviderName() === 'claude-code') return Boolean(env('CLAUDE_CODE_OAUTH_TOKEN'));
   if (llmProviderName() === 'gemini') {
     return env('GOOGLE_GENAI_USE_VERTEXAI') === 'true' ? Boolean(env('GOOGLE_CLOUD_PROJECT')) : Boolean(env('GEMINI_API_KEY'));
   }
@@ -114,6 +115,7 @@ export function llmKeyConfigured(): boolean {
 }
 
 function llmKeyName(): string {
+  if (llmProviderName() === 'claude-code') return 'CLAUDE_CODE_OAUTH_TOKEN';
   if (llmProviderName() !== 'gemini') return 'ANTHROPIC_API_KEY';
   return env('GOOGLE_GENAI_USE_VERTEXAI') === 'true' ? 'GOOGLE_CLOUD_PROJECT' : 'GEMINI_API_KEY';
 }

@@ -78,6 +78,9 @@ src/collectors/ → src/dedup/ → src/store/ → src/extractors/ → src/analyz
   **例外**: SESマッチング（`src/ses/`）はコスト最適化のため既定で 抽出=Haiku 5.5・
   最終判定/文面生成=Sonnet 5.5（`ANTHROPIC_MODEL_EXTRACT` / `ANTHROPIC_MODEL_MATCH` で変更可）。
   Haiku 4.5 以前は adaptive thinking・effort 非対応のため `src/llm/anthropic.ts` が自動で外す（Haiku 5.5 には付ける）
+- `LLM_PROVIDER=claude-code`: サブスク認証（`CLAUDE_CODE_OAUTH_TOKEN`）で Claude Code CLI（`claude -p`）を子プロセスとして呼ぶ
+  （`src/llm/claudeCode.ts`。OAuthトークンは Messages API・SDK には使えない。環境変数は許可リストだけ渡し ANTHROPIC_API_KEY は渡さない。
+  上限到達は `SubscriptionLimitError`＝残高切れ扱いで試運転へ引き継ぐ）
 - **adaptive thinking**（`thinking: { type: 'adaptive' }`）を使う。content 配列には
   thinking ブロックが含まれるため、text は `content[0]` 決め打ちではなく `find` で探す。
   同一モデルでの多ターン継続では content 全体をそのまま履歴に戻す（thinking 維持）

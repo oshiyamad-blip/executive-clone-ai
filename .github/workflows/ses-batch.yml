@@ -163,6 +163,12 @@ jobs:
           workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
+      - name: Claude Code CLI を入れる（LLM_PROVIDER=claude-code のときだけ）
+        if: ${{ inputs.mode != 'デモ' && vars.LLM_PROVIDER == 'claude-code' }}
+        run: |
+          npm install -g @anthropic-ai/claude-code@2.1.337
+          claude --version
+
       - name: 設定の事前確認（接続なし・値は表示しません）と本番バッチ
         if: ${{ inputs.mode != 'デモ' }}
         env:
@@ -179,7 +185,10 @@ jobs:
           SES_ENVIRONMENT_SENTINEL: ${{ secrets.SES_ENVIRONMENT_SENTINEL }}
 
           # ---- Secrets（必須）----
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # LLM_PROVIDER=claude-code のときは API キーを渡さない（渡すとサブスクより API が優先され、API の残高を使うため）
+          ANTHROPIC_API_KEY: ${{ vars.LLM_PROVIDER != 'claude-code' && secrets.ANTHROPIC_API_KEY || '' }}
+          # LLM_PROVIDER=claude-code（サブスク）のときの認証。claude setup-token で作ったトークン
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ vars.LLM_PROVIDER == 'claude-code' && secrets.CLAUDE_CODE_OAUTH_TOKEN || '' }}
           # SES のメインの Google の鍵（DWDを登録しないサービスアカウント）。Workload Identity 連携のときは鍵を渡さない
           SES_GOOGLE_AUTH: ${{ env.SES_WIF_ENABLED == 'true' && 'adc' || '' }}
           SES_GOOGLE_SA_EMAIL: ${{ secrets.SES_GOOGLE_SA_EMAIL }}
@@ -225,7 +234,7 @@ jobs:
           GEMINI_API_KEY: ${{ vars.LLM_PROVIDER == 'gemini' && secrets.GEMINI_API_KEY || '' }}
 
           # ---- Variables（ログに表示されます。公開して困らない調整値だけ。未設定なら既定値。値の意味は .env.example）----
-          LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'anthropic' }}
           SES_ALLOW_GEMINI_API: ${{ vars.SES_ALLOW_GEMINI_API }}
           SES_NOTIFY_ALLOW_EXTERNAL: ${{ vars.SES_NOTIFY_ALLOW_EXTERNAL }}
           SES_RETENTION_DAYS: ${{ vars.SES_RETENTION_DAYS }}
