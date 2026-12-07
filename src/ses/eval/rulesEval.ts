@@ -36,7 +36,7 @@ import { usageCostUsd, usageCostJpy, estimateCallJpy, jpyPerUsd, cacheReadShare,
 import { supportsAdaptiveThinking, supportsEffort } from '../../llm/anthropic.js';
 import { recordLlmUsage, getLlmUsageLog } from '../../llm/usage.js';
 import { isModelUnavailableError, isCreditExhausted, SubscriptionLimitError } from '../../llm/errors.js';
-import { claudeCodeJson, claudeCodeJsonWithDocuments } from '../../llm/claudeCode.js';
+import { claudeCodeJson, claudeCodeJsonWithDocuments, __resetClaudeCodeLimitForTest } from '../../llm/claudeCode.js';
 import { handoffEnabled, salesMinPriority } from '../config.js';
 import { parseHandoff, handoffRows, decideApiRun, formatJst, type HandoffState } from '../handoff.js';
 import { trialCheck, trialRows } from '../trial/handoff.js';
@@ -7774,6 +7774,18 @@ process.stdin.on('end', () => {
     }
     check('claude-code: 利用上限のエラーは SubscriptionLimitError（固定文言）で、残高切れ扱いになる',
       limitErr instanceof SubscriptionLimitError && isCreditExhausted(limitErr) && !String((limitErr as Error).message).includes('1700000000'));
+
+    await rm(dump, { force: true });
+    await writeFile(modeFile, 'ok');
+    let afterLimit: unknown;
+    try {
+      await claudeCodeJson('s', 'u', schema, 1000, { maxRetries: 0 });
+    } catch (e) {
+      afterLimit = e;
+    }
+    const spawned = await readFile(dump, 'utf8').then(() => true, () => false);
+    check('claude-code: 上限に達した後の呼び出しは CLI を起動せず SubscriptionLimitError', afterLimit instanceof SubscriptionLimitError && !spawned);
+    __resetClaudeCodeLimitForTest();
 
     await writeFile(modeFile, 'nostruct');
     let schemaErr: unknown;
