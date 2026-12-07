@@ -1,4 +1,6 @@
 import '../env.js';
+import { accessSync, constants as fsConstants } from 'node:fs';
+import { delimiter, join } from 'node:path';
 // 本番実行前の設定の事前確認（npm run ses:preflight）。外部には一切接続しない（オフライン）。
 // GitHub Actions の定時バッチで本番の直前に実行し、Secrets / Variables の渡し漏れ・貼り付け誤りを
 // メール・スプレッドシート・LLMに触れる前に検出する。公開ログで実行するため、鍵・パスワード・ID・アドレス等の
@@ -351,6 +353,20 @@ function checkRuntime(): void {
   }
 }
 
+// claude CLI が実行できる場所にあるか（手元の確認だけ。ネットワークには出ない）
+function claudeBinaryFound(): boolean {
+  const bin = settingValue('CLAUDE_CODE_BIN') || 'claude';
+  const candidates = bin.includes('/') ? [bin] : (process.env.PATH ?? '').split(delimiter).filter(Boolean).map((d) => join(d, bin));
+  return candidates.some((c) => {
+    try {
+      accessSync(c, fsConstants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+}
+
 function checkLlm(): void {
   section('LLM（生成AI）— 必須');
   const provider = llmProviderName();
@@ -365,8 +381,16 @@ function checkLlm(): void {
     else bad('LLM_PROVIDER=gemini ですが GEMINI_API_KEY（Vertex AI の場合は GOOGLE_CLOUD_PROJECT）が未設定です');
     const dataUse = geminiDataUseProblem({ provider, vertex: geminiUsesVertex(), acknowledged: geminiApiAcknowledged(), production: !demoModeExplicit() });
     if (dataUse) bad(dataUse);
+  } else if (provider === 'claude-code') {
+    const token = settingValue('CLAUDE_CODE_OAUTH_TOKEN');
+    if (!token) bad('LLM_PROVIDER=claude-code ですが CLAUDE_CODE_OAUTH_TOKEN が未設定です（claude setup-token で作り、Secrets に登録してください）');
+    else if (/\s/.test(token)) bad('CLAUDE_CODE_OAUTH_TOKEN に空白・改行が含まれています（トークンだけを貼り付けてください）');
+    else ok('CLAUDE_CODE_OAUTH_TOKEN: 設定済み');
+    if (settingValue('ANTHROPIC_API_KEY')) warn('ANTHROPIC_API_KEY も設定されています（claude-code では claude CLI に渡さないので、不要なら Secrets から削除できます）');
+    if (claudeBinaryFound()) ok('claude CLI: 見つかりました');
+    else bad('claude CLI が見つかりません（npm install -g @anthropic-ai/claude-code を実行するか、CLAUDE_CODE_BIN にパスを指定してください）');
   } else {
-    bad('LLM_PROVIDER の値が正しくありません（anthropic または gemini）');
+    bad('LLM_PROVIDER の値が正しくありません（anthropic・gemini・claude-code のどれか）');
   }
   info(`モデル: 抽出 ${extractModel()} / 最終判定・紹介文面 ${matchModel()}`);
   if (provider === 'anthropic') {

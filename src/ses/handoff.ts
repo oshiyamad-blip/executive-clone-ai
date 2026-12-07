@@ -145,6 +145,7 @@ export function __setCreditProbeForTest(fn: (() => Promise<CreditProbe>) | null)
 // 最小のリクエストを1回送って残高を確かめる。残高不足だけを exhausted とし、その他の失敗は unknown（担当は変えない）
 export async function probeLlmCredit(): Promise<CreditProbe> {
   if (probeOverride) return probeOverride();
+  // gemini・claude-code は残高を確かめる呼び出しをしない（サブスクの上限切れは実行中の SubscriptionLimitError で分かる）
   if (isDemo() || llmProviderName() !== 'anthropic') return 'ok';
   try {
     await generateText('接続確認', [{ role: 'user', content: 'ok' }], { model: extractModel(), maxTokens: 16, maxRetries: 0, timeoutMs: 30_000, thinking: false });
