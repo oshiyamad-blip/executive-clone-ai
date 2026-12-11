@@ -7,7 +7,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { buildProperCandidates } from '../proper/index.js';
 import { __setProperJudgeForTest, __setCachedProjectIdsForTest } from '../proper/judge.js';
-import { salesPriorityOf, salesPriorityWithoutHighRateRule, salesPriorityWithoutBasicDesignRule, belowMinPriority, SALES_SKIPPED_STATUS } from '../proper/salesList.js';
+import { salesPriorityOf, salesPriorityWithoutHighRateRule, salesPriorityWithoutBasicDesignRule, salesPriorityWithoutHurdleRule, belowMinPriority, SALES_SKIPPED_STATUS } from '../proper/salesList.js';
 import { jstDateOf } from '../dates.js';
 import { commuteDistanceOf } from '../commute.js';
 import {
@@ -101,7 +101,9 @@ export interface LabelsEvalResult {
     // 高単価×必須△・年数不足の規則（PROPER_HIGH_RATE_GAP_MAN）を当てて載らなくなる組と、そのうち営業が提案済以降にした組（0 でなければ規則を見直す）
     highRateRule?: { dropped: number; droppedProposed: number; proposedKeys: string[] };
     // 基本設計が必須なのに経歴に基本設計の無い組（PROPER_BASIC_DESIGN_STRICT）の規則で載らなくなる組と、そのうち営業が提案済以降にした組
-    basicDesignRule?: { dropped: number; droppedProposed: number; proposedKeys: string[] }; claude: { checked: number; good: number; validityPct: number | null } } | null;
+    basicDesignRule?: { dropped: number; droppedProposed: number; proposedKeys: string[] };
+    // 「ハードルが高い」の規則（PROPER_HURDLE_RULES）で載らなくなる組と、そのうち営業が提案済以降にした組
+    hurdleRule?: { dropped: number; droppedProposed: number; proposedKeys: string[] }; claude: { checked: number; good: number; validityPct: number | null } } | null;
 }
 
 const pct = (a: number, b: number): number | null => (b > 0 ? Math.round((a / b) * 1000) / 10 : null);
@@ -109,10 +111,11 @@ const bump = (m: Record<string, number>, k: string) => { m[k] = (m[k] ?? 0) + 1;
 
 // 保存した判定をそのまま返す判定器で今のコードの優先度を計算する。要員ごと・judgedAt の日付（JST）ごとにまとめて1回で通す
 // highRateDropped: 高単価×必須△・年数不足の規則（B4）で、規則が無ければ載っていた組が載らなくなるものの key
-async function recomputedPriorities(pairs: LabelPair[], engineersByHash: Map<string, ProperEngineer>): Promise<{ priorities: Map<string, string>; highRateDropped: Set<string>; basicDesignDropped: Set<string> }> {
+async function recomputedPriorities(pairs: LabelPair[], engineersByHash: Map<string, ProperEngineer>): Promise<{ priorities: Map<string, string>; highRateDropped: Set<string>; basicDesignDropped: Set<string>; hurdleDropped: Set<string> }> {
   const out = new Map<string, string>();
   const highRateDropped = new Set<string>();
   const basicDesignDropped = new Set<string>();
+  const hurdleDropped = new Set<string>();
   const judgments = new Map(pairs.map((p) => [p.key, p.judgment]));
   __setProperJudgeForTest(async (e, p) => {
     const j = judgments.get(`${e.id}|${p.id}`);
@@ -137,6 +140,7 @@ async function recomputedPriorities(pairs: LabelPair[], engineersByHash: Map<str
       for (const c of candidates) {
         if (belowMinPriority(salesPriorityOf(c)) && !belowMinPriority(salesPriorityWithoutHighRateRule(c))) highRateDropped.add(`${c.ownEngineerId}|${c.projectId}`);
         if (belowMinPriority(salesPriorityOf(c)) && !belowMinPriority(salesPriorityWithoutBasicDesignRule(c))) basicDesignDropped.add(`${c.ownEngineerId}|${c.projectId}`);
+        if (belowMinPriority(salesPriorityOf(c)) && !belowMinPriority(salesPriorityWithoutHurdleRule(c))) hurdleDropped.add(`${c.ownEngineerId}|${c.projectId}`);
       }
       for (const p of group) out.set(p.key, byKey.get(p.key) ?? PRIORITY_NONE);
     } catch (err) {
@@ -145,7 +149,7 @@ async function recomputedPriorities(pairs: LabelPair[], engineersByHash: Map<str
   }
   __setProperJudgeForTest(null);
   __setCachedProjectIdsForTest(null);
-  return { priorities: out, highRateDropped, basicDesignDropped };
+  return { priorities: out, highRateDropped, basicDesignDropped, hurdleDropped };
 }
 
 export async function evaluateLabels(dir: string): Promise<LabelsEvalResult> {
@@ -174,12 +178,13 @@ export async function evaluateLabels(dir: string): Promise<LabelsEvalResult> {
   let priority: LabelsEvalResult['priority'] = null;
   const rated = usable.filter((p) => sales.has(p.key));
   if (rated.length > 0) {
-    const { priorities: now, highRateDropped, basicDesignDropped } = await recomputedPriorities(rated, engineersByHash);
+    const { priorities: now, highRateDropped, basicDesignDropped, hurdleDropped } = await recomputedPriorities(rated, engineersByHash);
     const rows: Record<string, PriorityRow> = {};
     let changed = 0;
     let compared = 0;
     const highRateRule = { dropped: 0, droppedProposed: 0, proposedKeys: [] as string[] };
     const basicDesignRule = { dropped: 0, droppedProposed: 0, proposedKeys: [] as string[] };
+    const hurdleRule = { dropped: 0, droppedProposed: 0, proposedKeys: [] as string[] };
     const claude = { checked: 0, good: 0, validityPct: null as number | null };
     for (const p of rated) {
       const prio = now.get(p.key);
@@ -201,6 +206,13 @@ export async function evaluateLabels(dir: string): Promise<LabelsEvalResult> {
           basicDesignRule.proposedKeys.push(p.key);
         }
       }
+      if (hurdleDropped.has(p.key)) {
+        hurdleRule.dropped += 1;
+        if (PROPOSED_OR_LATER.includes(s.status)) {
+          hurdleRule.droppedProposed += 1;
+          hurdleRule.proposedKeys.push(p.key);
+        }
+      }
       if ((p.priority || PRIORITY_NONE) !== prio) changed += 1;
       const row = (rows[prio] ??= { n: 0, checks: {}, checked: 0, validityPct: null, reasons: {}, proposed: 0 });
       row.n += 1;
@@ -217,7 +229,7 @@ export async function evaluateLabels(dir: string): Promise<LabelsEvalResult> {
     }
     for (const row of Object.values(rows)) row.validityPct = pct((row.checks['◎'] ?? 0) + (row.checks['○'] ?? 0), row.checked);
     claude.validityPct = pct(claude.good, claude.checked);
-    priority = { rows, changedFromStored: changed, compared, claude, highRateRule: { ...highRateRule, proposedKeys: highRateRule.proposedKeys.slice(0, MISSED_MAX) }, basicDesignRule: { ...basicDesignRule, proposedKeys: basicDesignRule.proposedKeys.slice(0, MISSED_MAX) } };
+    priority = { rows, changedFromStored: changed, compared, claude, highRateRule: { ...highRateRule, proposedKeys: highRateRule.proposedKeys.slice(0, MISSED_MAX) }, basicDesignRule: { ...basicDesignRule, proposedKeys: basicDesignRule.proposedKeys.slice(0, MISSED_MAX) }, hurdleRule: { ...hurdleRule, proposedKeys: hurdleRule.proposedKeys.slice(0, MISSED_MAX) } };
   }
   const outcome = outcomeOf(pairs.map((p) => sales.get(p.key)).filter((x): x is LabelSales => x !== undefined));
   const commute = commuteDistribution(
@@ -280,6 +292,11 @@ export function formatResult(res: LabelsEvalResult, base: LabelsEvalResult | nul
       lines.push(`  基本設計が必須で経歴に基本設計の無い組の規則で載らなくなる組: ${bd.dropped}（うち営業が提案済以降にした組 ${bd.droppedProposed}${bd.droppedProposed > 0 ? '。規則を見直す' : ''}）`);
       lines.push('    （ラベルの控えに残る範囲で数えた近い値: 必須の文は保存した判定の checks、経歴は控えた要員の工程年数とプロフィール文。控えに無い情報は数えられない）');
       if (bd.proposedKeys.length > 0) lines.push(`    提案済以降だった組（最大${MISSED_MAX}件）: ${bd.proposedKeys.join(', ')}`);
+    }
+    const hu = res.priority.hurdleRule;
+    if (hu) {
+      lines.push(`  「ハードルが高い」の規則（運用中心×構築・移行・設計／必須の経験なし／一人称・リーダーの必須）で載らなくなる組: ${hu.dropped}（うち営業が提案済以降にした組 ${hu.droppedProposed}${hu.droppedProposed > 0 ? '。規則を見直す' : ''}）`);
+      if (hu.proposedKeys.length > 0) lines.push(`    提案済以降だった組（最大${MISSED_MAX}件）: ${hu.proposedKeys.join(', ')}`);
     }
     lines.push(`  保存時と優先度が違う組: ${res.priority.changedFromStored}/${res.priority.compared}`);
   }

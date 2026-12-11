@@ -28,7 +28,7 @@ import {
 } from '../../database/sheets.js';
 import { syncProperMaster, loadProperEngineers, properLabelOf, properMasterConfigured, type ProperSyncResult } from './master.js';
 import { buildProperProposalDraft } from './proposal.js';
-import { hasBasicDesignExperience } from './basicDesign.js';
+import { hasBasicDesignExperience, isOpsCenteredEngineer } from './basicDesign.js';
 import { writeSalesList, salesListConfigured, readSalesAllValues, projectIdOf, salesRowOf, mergeSalesRows, HIGH_RATE_GAP_MAN, SalesHeaderMismatchError } from './salesList.js';
 import type { Project, ProperEngineer, ProperCandidate, OwnMatch, ProperJudgment } from '../../types/index.js';
 
@@ -409,7 +409,7 @@ export async function buildProperCandidates(
     // 元のメールにAIへの指示らしき記載がある案件には、提案文面（下書きの元）を用意しない（要確認で人が確かめる）
     const suspicious = project.injectionSuspected || /AIへの指示らしき記載/.test(m.judgment?.reviewNotes.join('') ?? '');
     const draftToProject = suspicious ? undefined : buildProperProposalDraft(engineer, project, m.judgment?.pitch);
-    candidates.push({ ...m, properLabel: properLabelOf(engineer), engineerAvailableFrom: engineer.availableFrom, engineerResidence: engineer.residence, engineerHasBasicDesign: hasBasicDesignExperience(engineer), ...(draftToProject ? { draftToProject } : {}), ...(reference ? { reference: true } : {}) });
+    candidates.push({ ...m, properLabel: properLabelOf(engineer), engineerAvailableFrom: engineer.availableFrom, engineerResidence: engineer.residence, engineerHasBasicDesign: hasBasicDesignExperience(engineer), engineerOpsCentered: isOpsCenteredEngineer(engineer), ...(draftToProject ? { draftToProject } : {}), ...(reference ? { reference: true } : {}) });
   }
   return { candidates, stats, auditHitKeys };
 }
