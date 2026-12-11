@@ -425,6 +425,7 @@ export interface ProperCandidate extends OwnMatch {
   engineerAvailableFrom?: string | null; // 要員の稼働可能日 ISO（待機中の判定用。不明・未設定は待機中としない）
   engineerResidence?: string; // 要員の最寄駅・住まい（原文。通勤距離の印用。名簿の最寄）
   engineerHasBasicDesign?: boolean; // 要員の経歴に基本設計（外部設計・概要設計）の経験があるか（優先度の規則用。未設定は判定しない）
+  engineerOpsCentered?: boolean; // 要員が運用・保守・監視中心か（「ハードルが高い」の規則用。未設定は判定しない）
   reference?: boolean; // 社員ごとの上限を超えた、AIが見送らなかった組（営業リストでは「D 参考」。数を出しつつ主な候補と分ける）
 }
 

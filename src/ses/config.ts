@@ -905,6 +905,13 @@ export function properBasicDesignStrict(): boolean {
   return !(v === 'false' || v === '0');
 }
 
+// 営業が「ハードルが高い」で見送りやすい型の組を C にする（営業リストの下限 B で載らない）。既定は有効。false/0 で無効
+//   ①運用・保守・監視が中心の要員×案件名か必須に構築・移行・設計 ②必須に経験なし（×）、または懸念に「経歴に無い」等 ③一人称・リーダー・PL・SL の必須が○でない
+export function properHurdleRules(): boolean {
+  const v = env('PROPER_HURDLE_RULES').toLowerCase();
+  return !(v === 'false' || v === '0');
+}
+
 // 待機中（稼働可能日が今日以前）の自社社員は、推奨・必須すべて○で単価だけ許容幅内で足りない組を B でなく A にする。false/0 で無効（既定は有効）
 export function properIdlePriority(): boolean {
   const v = env('PROPER_IDLE_PRIORITY').toLowerCase();

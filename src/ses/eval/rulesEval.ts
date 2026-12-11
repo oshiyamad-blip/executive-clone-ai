@@ -129,8 +129,8 @@ import {
   EMPTY_PROJECT_LEVEL, type EngineerLevel, type ProjectLevel,
 } from '../level.js';
 import { parseRosterSummary, isItInexperienced, summaryLevel, rosterAvailableFrom, mergeLevels } from '../proper/roster.js';
-import { salesPriorityOf, salesNotesOf, salesRowOf, mergeSalesRows, summaryValues, staffListValues, staffFilterFormula, staffTabName, formatRequests, sideTabFormatRequests, planSalesUpdate, addedWithinHours, jstLabel, salesPriorityWithoutHighRateRule, isHighRateWeakRequired, isBasicDesignMissing, salesPriorityWithoutBasicDesignRule, belowMinPriority, maxNoOf, expiredIdsOf, closedStateOf, similarClosedProject, projectIdOf, expiredOverflow, SALES_EXPIRED_TAB, SALES_COLUMNS, markRequirementsInMail, EVIDENCE_SHOW_MAX, writeSalesList, salesHeaderDiff, SalesHeaderMismatchError, __setSalesSheetsApiForTest } from '../proper/salesList.js';
-import { hasBasicDesignExperience } from '../proper/basicDesign.js';
+import { salesPriorityOf, salesNotesOf, salesRowOf, mergeSalesRows, summaryValues, staffListValues, staffFilterFormula, staffTabName, formatRequests, sideTabFormatRequests, planSalesUpdate, addedWithinHours, jstLabel, salesPriorityWithoutHighRateRule, isHighRateWeakRequired, isBasicDesignMissing, salesPriorityWithoutBasicDesignRule, salesPriorityWithoutHurdleRule, hurdleRulesOf, belowMinPriority, maxNoOf, expiredIdsOf, closedStateOf, similarClosedProject, projectIdOf, expiredOverflow, SALES_EXPIRED_TAB, SALES_COLUMNS, markRequirementsInMail, EVIDENCE_SHOW_MAX, writeSalesList, salesHeaderDiff, SalesHeaderMismatchError, __setSalesSheetsApiForTest } from '../proper/salesList.js';
+import { hasBasicDesignExperience, isOpsCenteredEngineer } from '../proper/basicDesign.js';
 import { mergeUnknownSkillTokens } from '../skillStats.js';
 import { resolveDateText, sanitizeIsoDate, resolveItemDate, jstDateOf } from '../dates.js';
 import {
@@ -4957,12 +4957,20 @@ function salesListChecks(): void {
   check('優先度: 条件付きでも必須がすべて met/close（尚可だけ unmet）ならB・checks の無い古い判定もB',
     salesPriorityOf(withJ('conditional', [{ kind: '必須', requirement: 'Java', status: 'met' }, { kind: '必須', requirement: 'SQL', status: 'close' }, { kind: '尚可', requirement: 'AWS', status: 'unmet' }])).startsWith('B') &&
       salesPriorityOf(withJ('conditional')).startsWith('B'));
-  check('優先度: 推奨なら必須に unmet があってもCにせずB（単価を満たさなくてもB）',
-    salesPriorityOf(withJ('recommend', [unmetReq])).startsWith('B') && salesPriorityOf(withJ('recommend', [unmetReq], { meetsRate: false })).startsWith('B'));
+  check('優先度: 推奨でも必須に unmet があればC（「ハードルが高い」の規則②。単価を満たさなくてもC）',
+    salesPriorityOf(withJ('recommend', [unmetReq])).startsWith('C') && salesPriorityOf(withJ('recommend', [unmetReq], { meetsRate: false })).startsWith('C'));
+  withEnv({ PROPER_HURDLE_RULES: '0' }, () => {
+    check('優先度: PROPER_HURDLE_RULES=0 なら今までどおり推奨×必須 unmet はB（単価を満たさなくてもB）',
+      salesPriorityOf(withJ('recommend', [unmetReq])).startsWith('B') && salesPriorityOf(withJ('recommend', [unmetReq], { meetsRate: false })).startsWith('B'));
+  });
   check('優先度: 推奨・単価を満たし必須がすべて met/close ならA',
     salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'met' }, { kind: '必須', requirement: 'SQL', status: 'close' }])).startsWith('A'));
-  check('優先度: 推奨・単価を満たしても必須の1つが unmet ならB（他の必須が met でも）',
-    salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'met' }, unmetReq])).startsWith('B'));
+  check('優先度: 推奨・単価を満たしても必須の1つが unmet ならC（他の必須が met でも。規則②）',
+    salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'met' }, unmetReq])).startsWith('C'));
+  withEnv({ PROPER_HURDLE_RULES: 'false' }, () => {
+    check('優先度: PROPER_HURDLE_RULES=false なら必須の1つが unmet の推奨はB',
+      salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'met' }, unmetReq])).startsWith('B'));
+  });
   check('優先度: 推奨で必須 unmet があっても needsReview ならC',
     salesPriorityOf(withJ('recommend', [unmetReq], { needsReview: true })).startsWith('C'));
   check('優先度: 尚可の unmet は関係せずA',
@@ -6426,6 +6434,7 @@ async function main(): Promise<void> {
     startWaitChecks();
     highRateWeakChecks();
     basicDesignPriorityChecks();
+    hurdlePriorityChecks();
     await salesKeepWriteChecks();
     salesKeepChecks();
     externalMatchChecks();
@@ -7165,6 +7174,46 @@ function basicDesignPriorityChecks(): void {
     hasBasicDesignExperience({ profileText: '・外部設計から運用まで担当' }) &&
     !hasBasicDesignExperience({ level: { skillYears: [], phaseYears: [{ phase: '詳細設計', years: 2 }], role: null }, profileText: '詳細設計・製造を担当' }) &&
     !hasBasicDesignExperience({}));
+}
+
+function hurdlePriorityChecks(): void {
+  section('営業リスト: 「ハードルが高い」で見送られやすい型は C（PROPER_HURDLE_RULES・既定は有効）');
+  const base = {
+    id: 'ownmatch_u_p1', ownEngineerId: 'u', ownEngineerName: 'U.U', projectId: 'p1', projectTitle: 'サーバ運用保守', projectRate: 60,
+    requiredProjectRate: 55, rateGapMan: 5, meetsRate: true, skillMatchRate: 1, band: 'strong' as const, locationOk: true, timingOk: true,
+    needsReview: false, score: 100, reason: '必要案件単価55万円に対し案件単価60万円。', agentEmail: 'x@example.com', detectedAt: new Date(), properLabel: 'U.U',
+  };
+  const req = (requirement: string, status: 'met' | 'close' | 'unmet' = 'met') => ({ kind: '必須' as const, requirement, status, quote: requirement });
+  const withJ = (checks: Array<Record<string, unknown>>, over: Record<string, unknown> = {}, judgmentOver: Record<string, unknown> = {}) =>
+    ({ ...base, ...over, judgment: { verdict: 'recommend', work: '', met: [], gaps: [], levelFit: '', pitch: '', concerns: [], reviewNotes: [], checks, ...judgmentOver } }) as unknown as ProperCandidate;
+  const ops = { engineerOpsCentered: true };
+  check('規則なしの基準: 運用保守の案件×必須○は A', salesPriorityOf(withJ([req('Linux運用')], ops)).startsWith('A'));
+  check('①運用中心の要員×案件名に構築は C', salesPriorityOf(withJ([req('Linux')], { ...ops, projectTitle: 'AWS基盤構築' })).startsWith('C') &&
+    hurdleRulesOf(withJ([req('Linux')], { ...ops, projectTitle: 'AWS基盤構築' })).includes('運用中心の要員×構築・移行・設計の案件'));
+  check('①必須の文に移行・設計があっても C', salesPriorityOf(withJ([req('サーバ移行経験')], ops)).startsWith('C') && salesPriorityOf(withJ([req('ネットワーク設計')], ops)).startsWith('C'));
+  check('①運用中心でない要員・未設定は対象外（A のまま）',
+    salesPriorityOf(withJ([req('Linux')], { engineerOpsCentered: false, projectTitle: 'AWS基盤構築' })).startsWith('A') && salesPriorityOf(withJ([req('Linux')], { projectTitle: 'AWS基盤構築' })).startsWith('A'));
+  check('②懸念に「経歴に無い」があれば C', salesPriorityOf(withJ([req('Java')], {}, { concerns: ['Spring Bootの実務が経歴に無い'] })).startsWith('C'));
+  check('②懸念の「記載が無い」「経験が無い」も C',
+    salesPriorityOf(withJ([req('Java')], {}, { concerns: ['TypeScriptの記載が無い'] })).startsWith('C') && salesPriorityOf(withJ([req('Java')], {}, { concerns: ['金融の経験が無い'] })).startsWith('C'));
+  check('②懸念がほかの内容なら対象外', salesPriorityOf(withJ([req('Java')], {}, { concerns: ['出社(文京区)が必要'] })).startsWith('A'));
+  check('④一人称・リーダーの必須が近い経験（△）なら C', salesPriorityOf(withJ([req('Java'), req('基本設計以降を一人称で対応', 'close')])).startsWith('C') &&
+    salesPriorityOf(withJ([req('サブリーダー経験', 'close')])).startsWith('C') && salesPriorityOf(withJ([req('PL経験', 'close')])).startsWith('C'));
+  check('④一人称・リーダーの必須が○なら対象外', salesPriorityOf(withJ([req('リーダー経験', 'met')])).startsWith('A'));
+  check('④英単語の一部の PL（PLC・PL/SQL の前後が英字）は語に数えない', salesPriorityOf(withJ([req('PLC制御', 'close')])).startsWith('A') && salesPriorityOf(withJ([req('SAMPLE', 'close')])).startsWith('A'));
+  check('④尚可の一人称は対象外', salesPriorityOf(withJ([req('Java'), { kind: '尚可', requirement: 'リーダー経験', status: 'unmet', quote: 'リーダー経験' }])).startsWith('A'));
+  check('IT 未経験×未経験可の組は対象外（B のまま）', salesPriorityOf(withJ([req('Java', 'unmet')], {}, { inexperiencedOk: true })).startsWith('B'));
+  check('AI判定の無い候補は対象外', hurdleRulesOf({ ...base, ...ops, projectTitle: '基盤構築' } as unknown as ProperCandidate).length === 0);
+  check('C は SALES_MIN_PRIORITY=B の既定で載らない', belowMinPriority(salesPriorityOf(withJ([req('Java', 'unmet')]))));
+  check('規則を入れる前の優先度（ラベルの確認用）は今までどおり', salesPriorityWithoutHurdleRule(withJ([req('Linux')], { ...ops, projectTitle: 'AWS基盤構築' })).startsWith('A'));
+  withEnv({ PROPER_HURDLE_RULES: '0' }, () => {
+    check('0 で無効（今までどおり A）', salesPriorityOf(withJ([req('Linux')], { ...ops, projectTitle: 'AWS基盤構築' })).startsWith('A') && hurdleRulesOf(withJ([req('Java', 'unmet')])).length === 0);
+  });
+  check('運用中心の判定: 運用・保守・監視の語が多く構築・設計の語が少なければ運用中心',
+    isOpsCenteredEngineer({ profileText: 'サーバ運用・監視・障害一次対応・保守。運用手順書の更新。監視設定の変更。' }) &&
+      !isOpsCenteredEngineer({ profileText: '基本設計・詳細設計・製造・テスト。運用保守も担当。' }) &&
+      !isOpsCenteredEngineer({ level: { skillYears: [], phaseYears: [{ phase: '詳細設計', years: 1 }], role: null }, profileText: '運用 運用 運用 保守 保守 監視' }) &&
+      !isOpsCenteredEngineer({ profileText: '運用保守' }) && !isOpsCenteredEngineer({}));
 }
 
 function highRateWeakChecks(): void {
