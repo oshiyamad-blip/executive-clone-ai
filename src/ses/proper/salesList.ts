@@ -11,9 +11,12 @@
 // - 精度チェック: 営業が候補ごとに「合っていたか」を付け、「精度集計」タブが優先度・要員ごとの妥当率を数式で出す（AI判定の精度の測定）
 import { google, type sheets_v4 } from 'googleapis';
 import { GOOGLE_REQUEST_TIMEOUT_MS, withGoogleRetry, columnLetter, quoteTab } from '../../database/sheetBook.js';
-import { properHighRateGapMan, properSalesSpreadsheetId, salesExpiredKeep, salesKeepHours, salesMinPriority } from '../config.js';
+import { properBasicDesignStrict, properHighRateGapMan, properHurdleRules, properIdlePriority, properSalesSpreadsheetId, salesExpiredKeep, salesKeepHours, salesMinPriority } from '../config.js';
 import { sesMainAuth } from '../googleCreds.js';
-import { norm } from './judge.js';
+import { jstDateOf } from '../dates.js';
+import { norm, isHighRateWeakJudgment } from './judge.js';
+import { requiresBasicDesign } from './basicDesign.js';
+import { commuteNoteOf } from '../commute.js';
 import { normalizeSubject } from '../resend.js';
 import { parseJstLabel } from '../trial/jstLabel.js';
 import type { Project, ProperCandidate, ProperEngineer, RateReason, RequirementCheck } from '../../types/index.js';
@@ -114,33 +117,79 @@ function yearShortRequiredOf(c: ProperCandidate): Array<{ requirement: string; s
 
 // 高単価（希望より PROPER_HIGH_RATE_GAP_MAN 万円以上）なのに、必須に「近い経験」（△）か年数不足がある組。単価が読めない・IT 未経験×未経験可の組は対象外
 export function isHighRateWeakRequired(c: ProperCandidate): boolean {
-  const gap = properHighRateGapMan();
-  if (gap <= 0 || c.rateGapMan === null || c.rateGapMan === undefined || c.rateGapMan < gap) return false;
-  if (!c.judgment || c.judgment.inexperiencedOk) return false;
-  return (c.judgment.checks ?? []).some((k) => k.kind === '必須' && k.status === 'close') || yearShortRequiredOf(c).length > 0;
+  return isHighRateWeakJudgment(c.judgment, c.rateGapMan, properHighRateGapMan());
+}
+
+// 基本設計が必須（必須の要件の文に基本設計・外部設計・概要設計）なのに、要員の経歴に基本設計の経験が無い組（PROPER_BASIC_DESIGN_STRICT）。
+// 営業の実績で「基本設計の経験なし」の見送りになりやすい型。経歴の有無が読めない候補（未設定）・IT 未経験×未経験可の組は対象外
+export function isBasicDesignMissing(c: ProperCandidate): boolean {
+  if (!properBasicDesignStrict() || c.engineerHasBasicDesign !== false || !c.judgment || c.judgment.inexperiencedOk) return false;
+  return requiresBasicDesign(c.judgment, [...(c.matchedSkills ?? []), ...(c.missingSkills ?? [])]);
+}
+
+// 営業が「ハードルが高い（スキル・経験不足）」で見送りやすい型（PROPER_HURDLE_RULES）。当たった規則の名前を返す（当たらなければ空）。
+// 見送り158行の洗い直しで決めた3つ: ①運用・保守・監視中心の要員×案件名か必須に構築・移行・設計 ②必須に経験なし（×）か、懸念に「経歴に無い」等
+// ③一人称・リーダー・PL・SL の必須が○でない。AI判定の無い候補・IT 未経験×未経験可の組は対象外
+const HURDLE_BUILD_WORDS = /構築|移行|設計/;
+const HURDLE_NOT_IN_CAREER = /経歴に(?:は)?(?:無い|ない|記載が無い|記載がない|見当たらない)|記載が(?:無い|ない)|経験が(?:無い|ない)/;
+const HURDLE_LEAD_WORDS = /一人称|リーダー|(?<![A-Za-z])(?:PL|SL)(?![A-Za-z])/;
+export function hurdleRulesOf(c: ProperCandidate): string[] {
+  const j = c.judgment;
+  if (!properHurdleRules() || !j || j.inexperiencedOk) return [];
+  const required = (j.checks ?? []).filter((k) => k.kind === '必須');
+  const requiredTexts = [...required.map((k) => k.requirement), ...(c.matchedSkills ?? []), ...(c.missingSkills ?? [])];
+  const hits: string[] = [];
+  if (c.engineerOpsCentered === true && [c.projectTitle, ...requiredTexts].some((t) => HURDLE_BUILD_WORDS.test(t ?? ''))) hits.push('運用中心の要員×構築・移行・設計の案件');
+  if (required.some((k) => k.status === 'unmet') || (j.concerns ?? []).some((t) => HURDLE_NOT_IN_CAREER.test(t))) hits.push('必須の経験が経歴に無い');
+  if (required.some((k) => k.status !== 'met' && HURDLE_LEAD_WORDS.test(k.requirement))) hits.push('一人称・リーダーの必須が満たせていない');
+  return hits;
 }
 
 // 優先度: 要確認（単価・スキル不明や指示混入疑い、AIの根拠が経歴に無い等）→ C。上限超え等の参考 → D。
 // 条件付きで経験の無い必須がある組も C。
 // AI判定のある候補は「推奨」かつ単価を満たせば A、ほかは B。AI判定の無い候補は、交渉や参考提案の注記が無く単価を満たす強マッチ → A
-export function salesPriorityOf(c: ProperCandidate): string {
-  return priorityOf(c, true);
+export function salesPriorityOf(c: ProperCandidate, now = new Date()): string {
+  return priorityOf(c, { highRate: true, basicDesign: true, hurdle: true }, now);
+}
+
+// 待機中（稼働可能日が今日（JST）以前。不明は待機中としない）の要員の、推奨・必須すべて○（unmet・close なし）で、A に届かない理由が単価不足だけの組。B でなく A にする（本人の了承が前提）
+export function isIdleRateShortUpgrade(c: ProperCandidate, now = new Date()): boolean {
+  if (!properIdlePriority() || !c.judgment || c.judgment.verdict !== 'recommend' || c.meetsRate) return false;
+  if (c.rateGapMan === null || c.rateGapMan === undefined || c.rateGapMan >= 0) return false;
+  const from = c.engineerAvailableFrom;
+  if (!from || from > jstDateOf(now)) return false;
+  if ((c.judgment.checks ?? []).some((k) => k.kind === '必須' && (k.status === 'unmet' || k.status === 'close'))) return false;
+  return yearShortRequiredOf(c).length === 0;
 }
 
 // 高単価×必須△・年数不足の規則を入れる前の優先度（過去のラベルに規則を当てたとき、載らなくなる組を数えるため）
-export function salesPriorityWithoutHighRateRule(c: ProperCandidate): string {
-  return priorityOf(c, false);
+export function salesPriorityWithoutHighRateRule(c: ProperCandidate, now = new Date()): string {
+  return priorityOf(c, { highRate: false, basicDesign: true, hurdle: true }, now);
 }
 
-function priorityOf(c: ProperCandidate, highRateRule: boolean): string {
+// 基本設計の規則（PROPER_BASIC_DESIGN_STRICT）を入れる前の優先度（過去のラベルに規則を当てたとき、載らなくなる組を数えるため）
+export function salesPriorityWithoutBasicDesignRule(c: ProperCandidate, now = new Date()): string {
+  return priorityOf(c, { highRate: true, basicDesign: false, hurdle: true }, now);
+}
+
+// 「ハードルが高い」の規則（PROPER_HURDLE_RULES）を入れる前の優先度（過去のラベルに規則を当てたとき、載らなくなる組を数えるため）
+export function salesPriorityWithoutHurdleRule(c: ProperCandidate, now = new Date()): string {
+  return priorityOf(c, { highRate: true, basicDesign: true, hurdle: false }, now);
+}
+
+function priorityOf(c: ProperCandidate, rules: { highRate: boolean; basicDesign: boolean; hurdle: boolean }, now: Date): string {
   if (c.needsReview) return SALES_PRIORITIES.c;
   if (c.reference) return SALES_PRIORITIES.d;
   // IT 未経験の社員 × 未経験可の案件は、必須の技術が経験なしでも C にせず、条件交渉の B にする（確認事項の先頭に注記がある）
   if (c.judgment?.inexperiencedOk) return SALES_PRIORITIES.b;
   if (unmetRequiredOf(c).length > 0) return SALES_PRIORITIES.c;
   // 高単価の案件は求める水準も高く、必須が近い経験どまり・年数不足の組は営業が見送りやすい。C にして営業リストの下限（B）で載せない
-  if (highRateRule && isHighRateWeakRequired(c)) return SALES_PRIORITIES.c;
+  if (rules.basicDesign && isBasicDesignMissing(c)) return SALES_PRIORITIES.c;
+  if (rules.highRate && isHighRateWeakRequired(c)) return SALES_PRIORITIES.c;
+  // 営業が「ハードルが高い」で見送りやすい型も C にして載せない
+  if (rules.hurdle && hurdleRulesOf(c).length > 0) return SALES_PRIORITIES.c;
   if (c.judgment) {
+    if (isIdleRateShortUpgrade(c, now)) return SALES_PRIORITIES.a;
     if (c.judgment.verdict !== 'recommend' || !c.meetsRate) return SALES_PRIORITIES.b;
     // 必須に経験なしの要件があるのに「提案推奨」と見えるのを避け、B までに抑える
     if ((c.judgment.checks ?? []).some((k) => k.kind === '必須' && k.status === 'unmet')) return SALES_PRIORITIES.b;
@@ -152,8 +201,12 @@ function priorityOf(c: ProperCandidate, highRateRule: boolean): string {
 }
 
 // 優先度の文言（「C 要確認」等）が営業リストに載せる下限（SALES_MIN_PRIORITY）より低いか。読めない文言は低いとみなさない
+function priorityRank(label: string): number {
+  return 'abcd'.indexOf(String(label ?? '').trim().charAt(0).toLowerCase());
+}
+
 export function belowMinPriority(label: string): boolean {
-  const rank = 'abcd'.indexOf(String(label ?? '').trim().charAt(0).toLowerCase());
+  const rank = priorityRank(label);
   return rank >= 0 && rank > 'abcd'.indexOf(salesMinPriority());
 }
 
@@ -188,6 +241,8 @@ export function jstLabel(d: Date): string {
 
 const CHECK_MARKS: Record<RequirementCheck['status'], string> = { met: '○', close: '△', unmet: '×' };
 const BULLET = /^\s*(?:[・\-*●○◯◎►▶>＞]|\d+[.．)）])/;
+// 改行の無い本文全体の1行に記号を付けても読めないため、この長さ（前後の空白を除く）を超える行には付けない
+export const MARK_LINE_MAX = 200;
 export const CHECK_LEGEND = '【要件の照合】○ 経験あり　△ 近い経験　× 経験なし（AIの判定を経歴と照合した結果。理由は右の「判定の理由」列）';
 
 // メール本文の必須・尚可の行の先頭に ○△× を付ける。1行に複数の要件がある行は行末に記号だけを要件の順に添え、
@@ -206,7 +261,7 @@ export function markRequirementsInMail(detail: string, checks: RequirementCheck[
     inSkill.push(skill);
   }
   const lineOf = (q: string): number => {
-    const hits = lines.flatMap((l, i) => (norm(l).includes(q) ? [i] : []));
+    const hits = lines.flatMap((l, i) => (l.trim().length <= MARK_LINE_MAX && norm(l).includes(q) ? [i] : []));
     // 要件の範囲が読めるメールで範囲外にしか無い語（案件名・見出しの飾り）には付けず、冒頭の一覧に回す
     return hits.find((i) => inSkill[i]) ?? hits.find((i) => BULLET.test(lines[i])) ?? (inSkill.includes(true) ? -1 : (hits[0] ?? -1));
   };
@@ -286,10 +341,10 @@ function rateReasonLine(c: ProperCandidate): string {
 }
 
 // 候補1件を「全体」タブの1行にする（No と人の入力列は後で埋める）
-export function salesRowOf(c: ProperCandidate, project: Project | undefined): Row {
+export function salesRowOf(c: ProperCandidate, project: Project | undefined, now = new Date()): Row {
   const row: Row = HEADER.map(() => '');
   const { negotiation, confirm } = salesNotesOf(c.reason);
-  row[COL['優先度']] = salesPriorityOf(c);
+  row[COL['優先度']] = salesPriorityOf(c, now);
   row[COL['要員']] = c.properLabel;
   row[COL['案件名']] = c.projectTitle;
   row[COL['案件単価(万)']] = c.projectRate ?? '';
@@ -302,7 +357,13 @@ export function salesRowOf(c: ProperCandidate, project: Project | undefined): Ro
   const yearNotes = /^年数:/m.test(negotiation) ? [] : yearShortRequiredOf(c).map((y) => `年数: 必須${y.requirement}に対し経歴約${y.shortYears.toFixed(1)}年`);
   row[COL['交渉ポイント']] = [negotiation, ...yearNotes].filter(Boolean).join('\n');
   const unmet = c.needsReview || c.reference ? [] : unmetRequiredOf(c);
-  row[COL['確認事項']] = unmet.length > 0 ? [`要確認: 経験の無い必須があります（${unmet.join('、')}）`, confirm].filter(Boolean).join('\n') : confirm;
+  const idleNote = !c.needsReview && !c.reference && !c.judgment?.inexperiencedOk && isIdleRateShortUpgrade(c, now)
+    ? `待機中のため、単価が${Math.abs(c.rateGapMan ?? 0)}万円足りなくても A（本人の了承が前提）`
+    : '';
+  const basicNote = !c.needsReview && !c.reference && isBasicDesignMissing(c) ? '基本設計の経験が経歴に無い（必須）' : '';
+  // 通勤距離の印（確認事項に足すだけ。優先度・載せる載せないは変えない）
+  const commuteNote = project ? commuteNoteOf(project, [c.engineerResidence ?? '']) ?? '' : '';
+  row[COL['確認事項']] = [unmet.length > 0 ? `要確認: 経験の無い必須があります（${unmet.join('、')}）` : '', basicNote, confirm, idleNote, commuteNote].filter(Boolean).join('\n');
   row[COL['判定の理由']] = checkReasonLines(c.judgment?.checks ?? []);
   row[COL['ID']] = c.id;
   if (project) {
@@ -600,6 +661,7 @@ export interface SalesUpdatePlan {
   rekeyed: number; // 案件IDが変わっても同じメールの行とみなして引き継いだ行数（試運転から本番への切り替え）
   belowMin: number; // 優先度が下限（SALES_MIN_PRIORITY）より低く、載せなかった候補の数
   keptRecent: number; // 候補から外れたが、追加から SALES_KEEP_HOURS 時間以内のため残した行数
+  resendKept: number; // 再送の判定が今の行より低い（同じ優先度なら古いメール）ため、今の行のまま残した行数
   rows: Row[]; // 書いた後のシートの並び（要員のタブ・件数用）
 }
 
@@ -674,11 +736,9 @@ export function planSalesUpdate(
   // 下限より低い候補は「候補でない」扱い（新しい行にせず、既存の行は候補から外れた行と同じ規則で消す／残す）
   const split = splitByMinPriority(fresh);
   fresh = split.kept;
-  const belowIds = new Set(split.below.flatMap((r) => [String(r[COL['ID']]), canonical(String(r[COL['ID']]))]));
-  const belowKeys = new Set(split.below.map((r) => legacyKey(String(r[COL['要員']]), String(r[COL['案件名']]))));
-  const demoted = (prev: Row) =>
-    belowMinPriority(String(prev[COL['優先度']])) || belowIds.has(String(prev[COL['ID']]).trim()) || belowIds.has(canonical(String(prev[COL['ID']]).trim())) ||
-    belowKeys.has(legacyKey(String(prev[COL['要員']]), String(prev[COL['案件名']])));
+  // 再送（別のメール）の判定が下限より低くても、今ある行は下げない。同じメールの判定し直し（同じID）だけ下げる
+  const belowIds = new Set(split.below.map((r) => String(r[COL['ID']])));
+  const demoted = (prev: Row) => belowMinPriority(String(prev[COL['優先度']])) || belowIds.has(String(prev[COL['ID']]).trim());
   // 追加から間もない行は、候補から外れても残す（募集終了・下限より低い行・要員が営業中でない行は除く。募集終了は eligible が先に片付ける）
   const recentKeep = (id: string, prev: Row) =>
     addedWithinHours(prev[COL['追加日時']], opts.addedAt, opts.keepHours ?? 0) && !demoted(prev) && Boolean(opts.engineerActive?.(id, prev));
@@ -722,6 +782,21 @@ export function planSalesUpdate(
   const endedRows: Row[] = [];
   const rows: Row[] = [];
   let keptRecent = 0;
+  let resendKept = 0;
+  // 再送（別のメール）に引き当たった行は、優先度が上がれば切り替え、同じなら新しいメールを使い、下がるなら今の行のまま残す
+  const resendIsWorse = (prev: Row, next: Row, nextId: string): boolean => {
+    if (nextId === String(prev[COL['ID']]).trim()) return false;
+    const a = mailRefOfRow(prev);
+    const b = mailRefOfRow(next);
+    if (a && b && sameMail(a, b)) return false;
+    const was = priorityRank(String(prev[COL['優先度']]));
+    const now = priorityRank(String(next[COL['優先度']]));
+    if (was < 0 || now < 0) return false;
+    if (now !== was) return now > was;
+    const prevAt = parseJstLabel(String(prev[COL['受信日時']] ?? ''));
+    const nextAt = parseJstLabel(String(next[COL['受信日時']] ?? ''));
+    return !Number.isNaN(prevAt) && !Number.isNaN(nextAt) && nextAt < prevAt;
+  };
   // 募集終了の案件の行は、営業の入力が無ければ控えへ移す（入力がある行は通常の扱いで残る）
   const eligible = (prev: Row) => {
     const id = String(prev[COL['ID']]).trim();
@@ -779,12 +854,19 @@ export function planSalesUpdate(
       return;
     }
     const match = matchOf.get(i);
-    if (match) {
+    if (match && resendIsWorse(prev, freshById.get(match) as Row, match)) {
+      resendKept += 1;
+      rows.push(prev);
+    } else if (match) {
       const next = [...(freshById.get(match) as Row)];
       next[COL['No']] = prev[COL['No']];
       next[COL['追加日時']] = prev[COL['追加日時']];
       HUMAN_COLS.forEach((c) => {
         next[c] = prev[c];
+      });
+      // 新しいメールから営業元を取り出せなかった回に、行に入っていた営業元を空で消さない
+      ['営業元会社', '営業元担当者', '営業元メール'].forEach((n) => {
+        if (String(next[COL[n]] ?? '').trim() === '' && String(prev[COL[n]] ?? '').trim() !== '') next[COL[n]] = prev[COL[n]];
       });
       carryStamps(next, prev, opts.addedAt ?? '');
       updates.push({ row: i + 2, values: next });
@@ -832,6 +914,7 @@ export function planSalesUpdate(
     rekeyed,
     belowMin: split.below.length,
     keptRecent,
+    resendKept,
     rows: [...rows, ...appends],
   };
 }
@@ -1351,10 +1434,10 @@ export async function writeSalesList(
     if (p) return { plan: p, rows: p.rows, closedRows: p.closedRows };
     const w = withoutClosed(values);
     // 全体を書き直す経路も同じく、下限より低い候補は載せず、その行は残さない
-    const lowIds = new Set(below.flatMap((r) => [String(r[COL['ID']]), canonical(String(r[COL['ID']]))]));
+    const lowIds = new Set(below.map((r) => String(r[COL['ID']])));
     const endedNow = new Set([...closedState.endedRowIds, ...w.closedRows.filter((r) => String(r[COL['見送り理由']]).trim() === SALES_ENDED_REASON).map((r) => String(r[COL['ID']]).trim())].map((id) => projectIdOf(canonical(id))).filter(Boolean));
     const keep = (id: string, prev: Row) =>
-      !lowIds.has(id) && !lowIds.has(canonical(id)) && !belowMinPriority(String(prev[COL['優先度']])) &&
+      !lowIds.has(id) && !belowMinPriority(String(prev[COL['優先度']])) &&
       (stillOpen(id, prev) || (addedWithinHours(prev[COL['追加日時']], addedAt, keepHours) && engineerActive(id, prev) && !endedNow.has(projectIdOf(canonical(id)))));
     return { plan: null, rows: mergeSalesRows(splitByMinPriority(w.fresh).kept, w.kept, legacy, keep, canonical, addedAt), closedRows: w.closedRows };
   };
@@ -1363,6 +1446,7 @@ export async function writeSalesList(
   let plan = planned.plan;
   let rows = planned.rows;
   if ((plan?.rekeyed ?? 0) > 0) console.log(`営業リスト: ID の付け替え${plan?.rekeyed}行`);
+  if ((plan?.resendKept ?? 0) > 0) console.log(`営業リスト: 再送の判定が今の行より低いため据え置き${plan?.resendKept}行`);
 
   // 要員のタブ: 行のある要員の分を揃え、いなくなった要員のタブ（バッチが作ったものだけ）を消す
   // 候補が0件の要員（いま営業している要員）にもタブを作る

@@ -89,7 +89,7 @@ export function demoModeExplicit(): boolean {
   return env('DEMO_MODE') === 'true';
 }
 
-// LLMプロバイダ（anthropic | gemini）
+// LLMプロバイダ（anthropic | gemini | claude-code）
 export function llmProviderName(): string {
   return envStr('LLM_PROVIDER', 'anthropic').toLowerCase();
 }
@@ -107,6 +107,7 @@ export function geminiApiAcknowledged(): boolean {
 
 // 使用中のLLMプロバイダの鍵（Gemini は AI Studio の鍵 または Vertex AI のプロジェクト）が揃っているか
 export function llmKeyConfigured(): boolean {
+  if (llmProviderName() === 'claude-code') return Boolean(env('CLAUDE_CODE_OAUTH_TOKEN'));
   if (llmProviderName() === 'gemini') {
     return env('GOOGLE_GENAI_USE_VERTEXAI') === 'true' ? Boolean(env('GOOGLE_CLOUD_PROJECT')) : Boolean(env('GEMINI_API_KEY'));
   }
@@ -114,6 +115,7 @@ export function llmKeyConfigured(): boolean {
 }
 
 function llmKeyName(): string {
+  if (llmProviderName() === 'claude-code') return 'CLAUDE_CODE_OAUTH_TOKEN';
   if (llmProviderName() !== 'gemini') return 'ANTHROPIC_API_KEY';
   return env('GOOGLE_GENAI_USE_VERTEXAI') === 'true' ? 'GOOGLE_CLOUD_PROJECT' : 'GEMINI_API_KEY';
 }
@@ -859,14 +861,61 @@ export function properRateToleranceMan(): number {
   return envNum('PROPER_RATE_TOLERANCE_MAN', 5, { min: 0 });
 }
 
-// 社員の稼働開始（今日より前なら今日）から案件の開始までがこの日数を超えるときは候補にしない（待機が長く出るため）。0 で無効
+// 社員の稼働開始（今日より前なら今日）から案件の開始までがこの日数を超えるときは候補にしない（待機が長く出るため）。
+// 既定 0（無効）。1 以上にすると PROPER_MAX_START_WAIT_MONTHS より優先して日数で判定する（明示した日数の上書き用）
 export function properMaxStartWaitDays(): number {
-  return envNum('PROPER_MAX_START_WAIT_DAYS', 45, { min: 0, int: true });
+  return envNum('PROPER_MAX_START_WAIT_DAYS', 0, { min: 0, int: true });
+}
+
+// 社員の稼働開始（今日より前なら今日）から暦でこの月数後の同じ日より後に始まる案件は候補にしない（月末は存在する末日に寄せる）。
+// 既定 1。0 で無効（PROPER_MAX_START_WAIT_DAYS が 1 以上ならそちらが優先）
+export function properMaxStartWaitMonths(): number {
+  return envNum('PROPER_MAX_START_WAIT_MONTHS', 1, { min: 0, int: true });
+}
+
+// 外部マッチ（試行）: 1回の実行でAI判定に回す組の上限・1日（JST）に新しく判定する組の上限・要員メールを遡る日数
+export function extPerRun(): number {
+  return envNum('EXT_PER_RUN', 16, { min: 0, int: true });
+}
+export function extDailyCap(): number {
+  return envNum('EXT_DAILY_CAP', 60, { min: 0, int: true });
+}
+export function extEngineerLookbackDays(): number {
+  return envNum('EXT_ENGINEER_LOOKBACK_DAYS', 7, { min: 1, int: true });
 }
 
 // 案件単価が希望よりこの額（万円/月）以上高く、必須に「近い経験」か年数不足がある組は優先度 C に下げる（営業の見送りと重なる型）。0 で無効
 export function properHighRateGapMan(): number {
   return envNum('PROPER_HIGH_RATE_GAP_MAN', 15, { min: 0 });
+}
+
+// 通勤距離の印（確認事項に足すだけで、組は外さない）: 常駐・出社のある案件で、要員の最寄駅と勤務地の駅の直線距離がこの km 以上のとき印を付ける。
+// 片道時間の目安は 直線km × 係数（分/km）。SES_COMMUTE_FLAG_KM が 0 なら印を付けない
+export function commuteFlagKm(): number {
+  return envNum('SES_COMMUTE_FLAG_KM', 30, { min: 0 });
+}
+export function commuteMinPerKm(): number {
+  return envNum('SES_COMMUTE_MIN_PER_KM', 1.7, { min: 0 });
+}
+
+// 基本設計が必須の案件に、基本設計の経験が無い自社社員を載せない（level.ts で工程が基本設計からの案件に詳細設計以下の要員は除外、
+// 営業リストでは必須に基本設計があり経歴に無い組を C にする）。既定は有効。false/0 で今までどおり（1段の不足は経験交渉の B）
+export function properBasicDesignStrict(): boolean {
+  const v = env('PROPER_BASIC_DESIGN_STRICT').toLowerCase();
+  return !(v === 'false' || v === '0');
+}
+
+// 営業が「ハードルが高い」で見送りやすい型の組を C にする（営業リストの下限 B で載らない）。既定は有効。false/0 で無効
+//   ①運用・保守・監視が中心の要員×案件名か必須に構築・移行・設計 ②必須に経験なし（×）、または懸念に「経歴に無い」等 ③一人称・リーダー・PL・SL の必須が○でない
+export function properHurdleRules(): boolean {
+  const v = env('PROPER_HURDLE_RULES').toLowerCase();
+  return !(v === 'false' || v === '0');
+}
+
+// 待機中（稼働可能日が今日以前）の自社社員は、推奨・必須すべて○で単価だけ許容幅内で足りない組を B でなく A にする。false/0 で無効（既定は有効）
+export function properIdlePriority(): boolean {
+  const v = env('PROPER_IDLE_PRIORITY').toLowerCase();
+  return !(v === 'false' || v === '0');
 }
 
 // プロパー候補のAI判定に回す組の上限（社員ごと）。上限は安全弁（通常は足切りを通った組をすべて判定する）。超えた組は次の回に回る（判定の控えは数えない）

@@ -174,6 +174,7 @@ export interface Engineer {
   agentCompany: string;
   agentContact: string;
   agentEmail: string;
+  businessFlow?: string; // 所属・商流・再委託の条件の原文（外部マッチで転売不可を外す）
   sourceMailId: string;
   replyTarget?: ReplyTarget; // 元の要員メールへ全員に返信するための情報
   receivedAt: Date;
@@ -336,6 +337,7 @@ export interface SesRawMail {
   receivedAt: Date;
   attachments: SesAttachment[];
   sheetLinks: string[]; // 本文中の Google スプレッドシートURL
+  listPageUrl?: string; // 本文が「表示されない方はこちら URL」だけで HTML 側に案件一覧があるメールの、一覧ページの URL（案件詳細の先頭に載せる）
   authDomain?: string; // 受信サーバーの送信ドメイン認証で DMARC に合格した From のドメイン（無ければ未設定。再送スキップの送り主の識別用）
 }
 
@@ -420,6 +422,10 @@ export interface ProperEngineer extends OwnEngineer {
 export interface ProperCandidate extends OwnMatch {
   properLabel: string; // 「プロパー」列の表示（提案用表記。氏名はプロパー管理表にだけ置く）。ログに出さない
   draftToProject?: DraftRef; // 案件の元メールへの全員に返信（提案文面。テンプレート生成）
+  engineerAvailableFrom?: string | null; // 要員の稼働可能日 ISO（待機中の判定用。不明・未設定は待機中としない）
+  engineerResidence?: string; // 要員の最寄駅・住まい（原文。通勤距離の印用。名簿の最寄）
+  engineerHasBasicDesign?: boolean; // 要員の経歴に基本設計（外部設計・概要設計）の経験があるか（優先度の規則用。未設定は判定しない）
+  engineerOpsCentered?: boolean; // 要員が運用・保守・監視中心か（「ハードルが高い」の規則用。未設定は判定しない）
   reference?: boolean; // 社員ごとの上限を超えた、AIが見送らなかった組（営業リストでは「D 参考」。数を出しつつ主な候補と分ける）
 }
 

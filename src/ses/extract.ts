@@ -25,6 +25,7 @@ import { toInitials } from './pii.js';
 import { PHASES, ROLES, sanitizeProjectLevel, hasLevelRequirement } from './level.js';
 import { capSubject } from '../collectors/email.js';
 import { looksLikeInjection, dataSafe } from './injection.js';
+import { withListPageLine } from './mail/htmlText.js';
 import type { SesRawMail, ExtractedItem, Project, Engineer, RemoteOption, ReplyTarget } from '../types/index.js';
 
 export { validIsoDate } from './dates.js';
@@ -41,6 +42,7 @@ export const EXTRACT_SYSTEM = `あなたはSES（システムエンジニアリ�
 
 抽出のルール:
 - 1通のメールに複数の案件・複数の要員が記載されている場合は、それぞれを配列の別要素として抽出してください
+- title（案件名）は、本文や添付の【案件名】・案件名の欄・件名に書かれた名前を使います。表の列番号・シート名・「営業中案件」のような一覧の題名・送り主の会社名から作らないでください。名前が書かれていなければ、作業内容の要点から20文字程度で付けます
 - 単金（金額）は原文の単位をそのまま rateUnit / desiredRateUnit で指定してください
   （万円/月表記は manYenPerMonth、円/時給表記は yenPerHour、円/日・日額表記は yenPerDay、円/月表記は yenPerMonth、「700千円」のような千円表記は thousandYenPerMonth）
 - 金額の書かれ方と値: 「〜85万円」「〜75万円程度」「100万円（超える場合は要相談）」は rateMax のみ。「60万円」のような単一の金額は
@@ -89,6 +91,7 @@ export const EXTRACT_SYSTEM = `あなたはSES（システムエンジニアリ�
 - 案件の businessFlow（商流メモ）には、参画の条件を原文の言い回しのまま入れてください: 商流・再委託の範囲（貴社社員まで／貴社1社先まで など）、
   所属・雇用形態（個人事業主・フリーランスの可否）、外国籍の可否と日本語の条件、年齢の条件（「年齢：〜45歳」「30代前半まで」など）、
   面談回数、精算幅。見出しの無い一覧でも、これらの語が書かれた行は businessFlow に含めてください（条件はコードで照合します）
+- 要員の businessFlow（所属・商流メモ）には、所属・商流・再委託の条件を原文の言い回しのまま入れてください（「貴社社員まで」「再委託不可」「プロパーのみ」「個人事業主」など。無ければ空文字）
 - 案件情報も要員情報も含まれないメール（雑談・事務連絡等）の場合は projects, engineers とも空配列にしてください
 - 営業元の会社名・担当者名・メールアドレスは、記載があれば必ず抽出してください（紹介メールの宛先に使用します）
 - 要員の displayName はイニシャルだけにしてください（例: "K.S."）。フルネームが書かれていても出力しないでください。
@@ -203,6 +206,7 @@ const ENGINEER_ITEM_SCHEMA = {
     agentCompany: { type: 'string' },
     agentContact: { type: 'string' },
     agentEmail: { type: 'string' },
+    businessFlow: { type: 'string' },
   },
   required: [
     'displayName',
@@ -220,6 +224,7 @@ const ENGINEER_ITEM_SCHEMA = {
     'agentCompany',
     'agentContact',
     'agentEmail',
+    'businessFlow',
   ],
 } as const;
 
@@ -276,6 +281,8 @@ export interface RawEngineer {
   agentCompany: string;
   agentContact: string;
   agentEmail: string;
+  // 所属・商流・再委託の条件の原文（外部マッチで転売不可の要員を外すのに使う）。古い抽出結果には無いことがある
+  businessFlow?: string;
 }
 
 export interface RawExtraction {
@@ -791,7 +798,7 @@ async function extractFromMail(mail: SesRawMail, attempt?: HealAttempt): Promise
   const items: ExtractedItem[] = [
     ...parsed.projects.map((p, i) => ({
       kind: 'project' as const,
-      project: withDetail(buildProject(p, mail, i, numbers), projectExcerpt(mail.body, parsed.projects.map((x) => x.title), i)),
+      project: withDetail(buildProject(p, mail, i, numbers), projectExcerpt(mail.body, parsed.projects.map((x) => x.title), i), mail.listPageUrl),
     })),
     ...parsed.engineers.map((e, i) => ({ kind: 'engineer' as const, engineer: buildEngineer(e, mail, i, numbers) })),
   ];
@@ -904,11 +911,21 @@ export function itemIdOf(kind: 'proj' | 'eng', mailId: string, index: number): s
   return hashId(kind, [mailId, kind, String(index)]);
 }
 
+// サブエージェントの出力は欄がずれて配列でない値（文字列など）が入ることがある。1件のために案件ごと落とさず、空として扱う
+function stringArray(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+}
+
+function skillYearsOf(v: unknown): Array<{ skill: string; years: number }> {
+  if (!Array.isArray(v)) return [];
+  return v.filter((s): s is { skill: string; years: number } => !!s && typeof s === 'object' && typeof s.skill === 'string' && typeof s.years === 'number');
+}
+
 // 抽出結果（LLMの出力）→ 案件。単金・日付の検証と補正はここで決定的に行う（numbers=null は原文照合を省く）
 export function buildProject(raw: RawProject, mail: SesRawMail, index: number, numbers: Set<string> | null): Project {
   const { required: requiredSkills, preferred: preferredSkills } = normalizeRequirementLists(
-    requirementItems(raw.requiredSkills),
-    requirementItems(raw.preferredSkills),
+    requirementItems(stringArray(raw.requiredSkills)),
+    requirementItems(stringArray(raw.preferredSkills)),
   );
   // 未知語の集計（営業元の会社名・担当者名・メールアドレスと同じ語は人名・社名の混入として数えない）
   tallySkillTokens(requirementMembers([...requiredSkills, ...preferredSkills]), [raw.agentCompany, raw.agentContact, raw.agentEmail]);
@@ -935,8 +952,10 @@ export function buildProject(raw: RawProject, mail: SesRawMail, index: number, n
   };
 }
 
-function withDetail(project: Project, detail: string): Project {
-  return detail ? { ...project, detail } : project;
+// 案件詳細を付ける。一覧ページの URL があれば先頭に1行足す（詳細が空でもこの1行は入れる）
+export function withDetail(project: Project, detail: string, listPageUrl?: string): Project {
+  const d = withListPageLine(detail, listPageUrl);
+  return d ? { ...project, detail: d } : project;
 }
 
 const EXCERPT_MAX = 600;
@@ -980,7 +999,7 @@ export function projectExcerpt(body: string, titles: string[], index: number): s
 // 案件のレベルの条件。年数は本文に現れる数値だけを通す（単金・年齢と同じく、照合の結果を左右する数値のため）
 function levelOf(raw: RawProject, numbers: Set<string> | null): { level?: Project['level'] } {
   const level = sanitizeProjectLevel({
-    skillYears: (raw.minYearsBySkill ?? []).map((s) => ({ skill: s.skill, years: sourceBacked(s.years, numbers) })),
+    skillYears: skillYearsOf(raw.minYearsBySkill).map((s) => ({ skill: s.skill, years: sourceBacked(s.years, numbers) })),
     totalYears: raw.minTotalYears === null || raw.minTotalYears === undefined ? null : sourceBacked(raw.minTotalYears, numbers),
     topPhase: raw.topPhase ?? null,
     role: raw.roleLevel ?? null,
@@ -1023,6 +1042,7 @@ export function buildEngineer(raw: RawEngineer, mail: SesRawMail, index: number,
     agentCompany: raw.agentCompany,
     agentContact: raw.agentContact,
     agentEmail: raw.agentEmail,
+    businessFlow: raw.businessFlow ?? '',
     sourceMailId: mail.id,
     receivedAt: mail.receivedAt,
     status: 'available',
