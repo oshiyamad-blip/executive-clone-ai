@@ -268,7 +268,12 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
   const met: string[] = [];
   const gaps: string[] = [];
   const reviewNotes: string[] = [];
-  const concerns = raw.concerns.map((c) => c.trim()).filter(Boolean);
+  // 判定の出力で懸念や要件の欄が配列にならず文字列などで返ることがあるため、形を揃えてから使う
+  const rawConcerns: unknown = raw.concerns;
+  const concernList: string[] = Array.isArray(rawConcerns) ? rawConcerns.filter((c): c is string => typeof c === 'string')
+    : typeof rawConcerns === 'string' ? [rawConcerns] : [];
+  const concerns = concernList.map((c) => c.trim()).filter(Boolean);
+  const requirements = Array.isArray(raw.requirements) ? raw.requirements : [];
   let substantive = 0;
   const heldTech = new Set<string>(); // 満たす・近い経験とした要件の技術名
   const askedTech = new Set<string>(); // 要件に出てくる技術名
@@ -277,8 +282,8 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
   let metCount = 0;
   let unmetCount = 0;
   const checks: RequirementCheck[] = [];
-  const quotes = raw.requirements.map((r) => norm(r.quote ?? r.requirement));
-  for (const r of raw.requirements) {
+  const quotes = requirements.map((r) => norm(r.quote ?? r.requirement));
+  for (const r of requirements) {
     const name = r.requirement.trim();
     if (!name) continue;
     if (isFragmentRequirement(name, quotes)) continue;
@@ -619,4 +624,12 @@ export async function judgeProperPairs(
     console.log(`プロパー判定: 似た要員の判定を使い回した組 ${sharedCount}（照合が合わず個別に判定 ${mismatchCount}）`);
   }
   return out;
+}
+
+// 高単価（希望より gapMan 万円以上）なのに、必須に「近い経験」（△）か年数不足がある判定。gapMan が 0 以下・差が読めない・IT 未経験×未経験可は対象外
+// （営業リストの isHighRateWeakRequired と外部マッチが同じ基準を使う）
+export function isHighRateWeakJudgment(j: Pick<ProperJudgment, 'checks' | 'inexperiencedOk'> | undefined, rateGapMan: number | null | undefined, gapMan: number): boolean {
+  if (gapMan <= 0 || rateGapMan === null || rateGapMan === undefined || rateGapMan < gapMan) return false;
+  if (!j || j.inexperiencedOk) return false;
+  return (j.checks ?? []).some((k) => k.kind === '必須' && (k.status === 'close' || typeof k.shortYears === 'number'));
 }
