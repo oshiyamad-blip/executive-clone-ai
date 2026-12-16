@@ -47,6 +47,7 @@ export interface RosterSummary {
   skills: string[];
   experienceText: string;
   note: string;
+  gender: '男性' | '女性' | null;
 }
 
 // 「■名　前：Y.Y」のような行 → { 名前: 'Y.Y' }（見出しの字間の空白は詰める。続きの行は前の見出しに足す）
@@ -83,6 +84,7 @@ export function parseRosterSummary(summary: string): RosterSummary {
     // 新しい研修明けの要員は「■経験年数」欄が無く社会人経験年数だけなので、既存の「なし（社会人経験…）」と同じ形にして未経験判定に載せる
     experienceText: get('経験年数') || (get('社会人経験年数') ? `なし（社会人経験${get('社会人経験年数')}）` : ''),
     note: get('備考'),
+    gender: get('性別').includes('男') ? '男性' : get('性別').includes('女') ? '女性' : null,
   };
 }
 
@@ -270,6 +272,7 @@ export function rosterEngineersFromValues(input: RosterInput, now = new Date()):
       requiredProjectRate: s.rateMan,
       residence: s.station,
       prefecture: normalizePrefecture(s.station),
+      ...(s.gender ? { gender: s.gender } : {}),
       availableDate: available,
       availableFrom: rosterAvailableFrom(available, now),
       remoteWish: 'unknown',

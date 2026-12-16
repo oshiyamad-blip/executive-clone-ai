@@ -117,6 +117,7 @@ import { LlmOutputError } from '../../llm/errors.js';
 import { mergeDraftColumns, isDraftStateActionable, DRAFT_STATE, type DraftColumns } from '../../database/mapping.js';
 import { evaluateOwnMatch, matchOwnEngineersToProjects, coversCoreTech, sharesTech, auditPairsForJudge, ownPairsForJudge, inexperiencedSkippedCount, metroResidenceSkippedCount, startWaitSkippedCount } from '../ownMatch.js';
 import { requiresKantoResidence, requiresMetroResidence } from '../residence.js';
+import { requiredGenderOf } from '../gender.js';
 import { acceptsInexperienced } from '../inexperienced.js';
 import { judgeProperPairs, verifyJudgment, pitchWithVerifiedYears, isFragmentRequirement, norm as judgeNorm, evidenceMentionsTech, isTruncatedRequirement, isGenericRequirement, __setProperJudgeForTest, __setCachedProjectIdsForTest, judgeUserPrompt, judgeSystemFor, INEXPERIENCED_PARAGRAPH, type RawProperJudgment } from '../proper/judge.js';
 import { buildProperCandidates, failGateTripped, selectPairsForJudge, dedupeProjects, applyJudgment, clearsBar, sameOpening, judgmentFit, weakOnRequired } from '../proper/index.js';
@@ -6380,6 +6381,26 @@ async function inexperiencedChecks(): Promise<void> {
     JSON.stringify(idsOf([gunma], [pKantoOnly])) === JSON.stringify(['G1|p_kanto_only']) && metroResidenceSkippedCount([gunma], [pKantoOnly], NOW) === 0);
   check('組の選び方: 東京在住の要員 × 「関東圏内」の案件は通る',
     JSON.stringify(idsOf([tokyo], [pKantoOnly])) === JSON.stringify(['T1|p_kanto_only']) && metroResidenceSkippedCount([tokyo], [pKantoOnly], NOW) === 0);
+
+  // 案件の必須の性別指定
+  const gOf = requiredGenderOf;
+  check('requiredGenderOf: 「26～35歳までの女性」「女性のみ」「営業経験2年ある女性」は女性、「男性限定」は男性',
+    gOf('26～35歳までの女性') === '女性' && gOf('女性のみ') === '女性' && gOf('営業経験2年ある女性') === '女性' && gOf('男性限定') === '男性');
+  check('requiredGenderOf: 「女性活躍中」「女性も歓迎」「男女問わず」「性別不問」「空」は null',
+    ['女性活躍中', '女性も歓迎', '男女問わず', '性別不問', '女性のみ。性別不問', ''].every((t) => gOf(t) === null));
+  check('parseRosterSummary: 「■性　別」の男性・女性を読み、欄が無ければ null',
+    parseRosterSummary('■性　別：男性').gender === '男性' && parseRosterSummary('■性　別：女性').gender === '女性' && parseRosterSummary('■年　齢：30歳').gender === null);
+  const male = own('M1', { skills: ['Linux'], gender: '男性' });
+  const female = own('F1', { skills: ['Linux'], gender: '女性' });
+  const pFemale = project({ id: 'p_female', title: 'Linux運用', requiredSkills: ['Linux', '26～35歳までの女性'], rateMax: 40, detail: '女性のみ' });
+  check('組の選び方: 男性の社員 × 必須に「女性のみ」の案件は組まず、女性・性別不明の社員は組む',
+    JSON.stringify(idsOf([male, tokyo, female], [pFemale])) === JSON.stringify(['F1|p_female', 'T1|p_female']), JSON.stringify(idsOf([male, tokyo, female], [pFemale])));
+  process.env.PROPER_GENDER_GATE = '0';
+  try {
+    check('PROPER_GENDER_GATE=0 なら男性の社員も組む', idsOf([male], [pFemale]).length === 1);
+  } finally {
+    delete process.env.PROPER_GENDER_GATE;
+  }
 
   // 指示文
   check('judgeSystemFor: 未経験の社員の指示文にだけ段落が入り、<engineer_profile> の前に置く',

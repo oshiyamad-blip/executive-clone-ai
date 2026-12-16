@@ -14,6 +14,7 @@ import { extractItems } from './extract.js';
 import { assessSkills, directSkillRate, impliedSkillNote, fmtMan, roundManDown, skillMatch } from './pricing.js';
 import { parseRequirements, skillCategory, techNamesIn } from './skillDict.js';
 import { defaultOwnRegion, isFullRemoteLocation, wideRegionOf } from './prefecture.js';
+import { excludedByGender } from './gender.js';
 import { excludedByResidence, livesOutsideMetro, projectRequiresKantoResidence, projectRequiresMetroResidence } from './residence.js';
 import { loadSkillEquivalences } from './skillEquiv.js';
 import { isTimingWithinGrace, isStartTooLate, ageLimitOf } from './match.js';
@@ -32,6 +33,7 @@ import {
   properInexperiencedStrict,
   properMaxStartWaitDays,
   properMaxStartWaitMonths,
+  properGenderGate,
 } from './config.js';
 import { acceptsInexperienced } from './inexperienced.js';
 import { evaluateLevel } from './level.js';
@@ -104,6 +106,11 @@ function excludedAsOutsideMetro(own: OwnEngineer, project: Project, opts: OwnMat
   return !opts.ignoreMetroGate && excludedByResidence(own.prefecture, project);
 }
 
+// 案件の必須に性別の指定（「女性のみ」等）があり、サマリの性別が合わない社員は組まない（性別不明は通す。PROPER_GENDER_GATE で無効）
+function excludedByGenderGate(own: OwnEngineer, project: Project, _opts: OwnMatchOptions): boolean {
+  return properGenderGate() && excludedByGender(own.gender, project);
+}
+
 // IT 未経験の社員 × 未経験可の記載が無い案件は、AI判定に回さない（理由「IT未経験のため対象外（未経験可の記載なし）」。PROPER_INEXPERIENCED_STRICT で無効）
 function excludedAsInexperienced(own: OwnEngineer, project: Project, opts: OwnMatchOptions): boolean {
   return Boolean(opts.forJudge && !opts.ignoreInexperiencedGate && own.itInexperienced && properInexperiencedStrict() && !acceptsInexperienced(project));
@@ -168,6 +175,7 @@ function evaluateOwnMatchDetailed(own: OwnEngineer, project: Project, now: Date,
   const ownRegion = wideRegionOf(own.prefecture) ?? defaultOwnRegion();
   if (!fullRemote && projectRegion && ownRegion && projectRegion !== ownRegion) return null;
   if (excludedAsOutsideMetro(own, project, opts)) return null;
+  if (excludedByGenderGate(own, project, opts)) return null;
   const locationOk = true;
 
   // 時期: どちらか不明なら通過(緩め)
