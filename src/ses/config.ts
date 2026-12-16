@@ -912,6 +912,12 @@ export function properHurdleRules(): boolean {
   return !(v === 'false' || v === '0');
 }
 
+// 案件の必須に性別の指定があるとき、合わない性別の自社社員を判定に回さない。false/0 で無効（既定は有効）
+export function properGenderGate(): boolean {
+  const v = env('PROPER_GENDER_GATE').toLowerCase();
+  return !(v === 'false' || v === '0');
+}
+
 // 「ハードルが高い」で見送った案件が、別の営業元から場所と必須スキルが同じで再送されたとき新しい行として戻さない。false/0 で無効（既定は有効）
 export function salesHurdleResendBlock(): boolean {
   const v = env('SALES_HURDLE_RESEND_BLOCK').toLowerCase();
