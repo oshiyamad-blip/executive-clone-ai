@@ -912,6 +912,12 @@ export function properHurdleRules(): boolean {
   return !(v === 'false' || v === '0');
 }
 
+// 「ハードルが高い」で見送った案件が、別の営業元から場所と必須スキルが同じで再送されたとき新しい行として戻さない。false/0 で無効（既定は有効）
+export function salesHurdleResendBlock(): boolean {
+  const v = env('SALES_HURDLE_RESEND_BLOCK').toLowerCase();
+  return !(v === 'false' || v === '0');
+}
+
 // 待機中（稼働可能日が今日以前）の自社社員は、推奨・必須すべて○で単価だけ許容幅内で足りない組を B でなく A にする。false/0 で無効（既定は有効）
 export function properIdlePriority(): boolean {
   const v = env('PROPER_IDLE_PRIORITY').toLowerCase();
