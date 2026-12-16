@@ -11,7 +11,7 @@
 // - 精度チェック: 営業が候補ごとに「合っていたか」を付け、「精度集計」タブが優先度・要員ごとの妥当率を数式で出す（AI判定の精度の測定）
 import { google, type sheets_v4 } from 'googleapis';
 import { GOOGLE_REQUEST_TIMEOUT_MS, withGoogleRetry, columnLetter, quoteTab } from '../../database/sheetBook.js';
-import { properBasicDesignStrict, properHighRateGapMan, properHurdleRules, properIdlePriority, properSalesSpreadsheetId, salesExpiredKeep, salesKeepHours, salesMinPriority } from '../config.js';
+import { properBasicDesignStrict, properHighRateGapMan, properHurdleRules, properIdlePriority, properSalesSpreadsheetId, salesExpiredKeep, salesHurdleResendBlock, salesKeepHours, salesMinPriority } from '../config.js';
 import { sesMainAuth } from '../googleCreds.js';
 import { jstDateOf } from '../dates.js';
 import { norm, isHighRateWeakJudgment } from './judge.js';
@@ -460,6 +460,9 @@ export interface ClosedSimilar {
   engineer: string;
   agency: string;
   title: string;
+  reason?: string; // 見送り理由（「ハードルが高い」の再送を戻さないため）
+  place?: string; // 勤務地
+  required?: string; // 必須スキル列
 }
 const SIMILAR_MIN_TITLE = 8; // 短い案件名は一般的な語だけで一致しやすいため照合しない
 const SIMILAR_DICE = 0.6;
@@ -496,9 +499,48 @@ export function similarClosedProject(engineer: string, agency: string, title: st
   if (!eng || !ag) return false;
   return closed.some((c) => c.engineer === eng && normalizeAgency(c.agency) === ag && similarCaseTitle(c.title, title));
 }
+// 見送り理由「ハードルが高い」で見送った案件が、別の営業元から少し違う案件名で再送されたときに戻さないための照合。
+// 営業元・案件名は違っても、同じ要員・同じ勤務地の場所の語・似た必須スキルなら同じ案件とみなす
+const HURDLE_REASON_PREFIX = 'ハードルが高い';
+const placeKeyOf = (s: string): string =>
+  s
+    .normalize('NFKC')
+    .trim()
+    .split(/[（(・/、,＋+\s]/)[0]
+    .replace(/駅$/, '')
+    .toLowerCase();
+const normalizeRequired = (s: string): string => normalizeCaseTitle(s);
+const similarRequired = (a: string, b: string): boolean => {
+  const x = normalizeRequired(a);
+  const y = normalizeRequired(b);
+  if (x.length < 6 || y.length < 6) return false;
+  const bx = bigramsOf(x);
+  const by = bigramsOf(y);
+  const common = [...bx].filter((g) => by.has(g)).length;
+  return (2 * common) / (bx.size + by.size) >= SIMILAR_DICE || common / Math.min(bx.size, by.size) >= SIMILAR_CONTAIN;
+};
+export function hurdleResentProject(engineer: string, place: string, required: string, closed: ClosedSimilar[]): boolean {
+  const eng = engineer.trim();
+  const pk = placeKeyOf(place);
+  if (!eng || pk.length < 2) return false;
+  return closed.some((c) => {
+    if (c.engineer !== eng || !(c.reason ?? '').trim().startsWith(HURDLE_REASON_PREFIX)) return false;
+    const ck = placeKeyOf(c.place ?? '');
+    return ck.length >= 2 && ck === pk && similarRequired(c.required ?? '', required);
+  });
+}
 const closedSimilarOf = (r: Row): ClosedSimilar[] =>
   isClosingStatus(String(r[COL['対応状況']] ?? ''))
-    ? [{ engineer: String(r[COL['要員']] ?? '').trim(), agency: String(r[COL['営業元会社']] ?? ''), title: String(r[COL['案件名']] ?? '') }]
+    ? [
+        {
+          engineer: String(r[COL['要員']] ?? '').trim(),
+          agency: String(r[COL['営業元会社']] ?? ''),
+          title: String(r[COL['案件名']] ?? ''),
+          reason: String(r[COL['見送り理由']] ?? '').trim(),
+          place: String(r[COL['勤務地']] ?? ''),
+          required: String(r[COL['必須スキル']] ?? ''),
+        },
+      ]
     : [];
 
 // 「クローズ済み」タブの照合用の集合。ID は同じ候補、keys は要員＋案件名（切り替え前後で ID が変わっても戻さないため）、
@@ -534,7 +576,7 @@ export function closedStateOf(values: string[][]): ClosedState {
     if (key) state.keys.add(key);
     const mail = mailRefOf(cell('要員'), cell('営業元メール'), cell('メール件名'), cell('受信日時'));
     if (mail) state.mails.push(mail);
-    if (isClosingStatus(cell('対応状況'))) state.similar.push({ engineer: cell('要員'), agency: cell('営業元会社'), title: cell('案件名') });
+    if (isClosingStatus(cell('対応状況'))) state.similar.push({ engineer: cell('要員'), agency: cell('営業元会社'), title: cell('案件名'), reason: cell('見送り理由'), place: cell('勤務地'), required: cell('必須スキル') });
     if (id && cell('対応状況') === SALES_SKIPPED_STATUS && cell('見送り理由') === SALES_ENDED_REASON) state.endedRowIds.add(id);
   }
   return state;
@@ -892,7 +934,8 @@ export function planSalesUpdate(
   const closedSimilar = [...(opts.closedSimilar ?? []), ...closedRows.flatMap(closedSimilarOf)];
   const isFreshAppend = (r: Row) =>
     !used.has(String(r[COL['ID']])) &&
-    !similarClosedProject(String(r[COL['要員']]), String(r[COL['営業元会社']]), String(r[COL['案件名']]), closedSimilar);
+    !similarClosedProject(String(r[COL['要員']]), String(r[COL['営業元会社']]), String(r[COL['案件名']]), closedSimilar) &&
+    !(salesHurdleResendBlock() && hurdleResentProject(String(r[COL['要員']]), String(r[COL['勤務地']] ?? ''), String(r[COL['必須スキル']] ?? ''), closedSimilar));
   const appends = sortSalesRows(fresh.filter(isFreshAppend)).map((r, k) => {
     const next = [...r];
     next[COL['No']] = maxNo + k + 1;

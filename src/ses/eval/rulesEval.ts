@@ -129,7 +129,7 @@ import {
   EMPTY_PROJECT_LEVEL, type EngineerLevel, type ProjectLevel,
 } from '../level.js';
 import { parseRosterSummary, isItInexperienced, summaryLevel, rosterAvailableFrom, mergeLevels } from '../proper/roster.js';
-import { salesPriorityOf, salesNotesOf, salesRowOf, mergeSalesRows, summaryValues, staffListValues, staffFilterFormula, staffTabName, formatRequests, sideTabFormatRequests, planSalesUpdate, addedWithinHours, jstLabel, salesPriorityWithoutHighRateRule, isHighRateWeakRequired, isBasicDesignMissing, salesPriorityWithoutBasicDesignRule, salesPriorityWithoutHurdleRule, hurdleRulesOf, belowMinPriority, maxNoOf, expiredIdsOf, closedStateOf, similarClosedProject, projectIdOf, expiredOverflow, SALES_EXPIRED_TAB, SALES_COLUMNS, markRequirementsInMail, EVIDENCE_SHOW_MAX, writeSalesList, salesHeaderDiff, SalesHeaderMismatchError, __setSalesSheetsApiForTest } from '../proper/salesList.js';
+import { salesPriorityOf, salesNotesOf, salesRowOf, mergeSalesRows, summaryValues, staffListValues, staffFilterFormula, staffTabName, formatRequests, sideTabFormatRequests, planSalesUpdate, addedWithinHours, jstLabel, salesPriorityWithoutHighRateRule, isHighRateWeakRequired, isBasicDesignMissing, salesPriorityWithoutBasicDesignRule, salesPriorityWithoutHurdleRule, hurdleRulesOf, belowMinPriority, maxNoOf, expiredIdsOf, closedStateOf, similarClosedProject, hurdleResentProject, projectIdOf, expiredOverflow, SALES_EXPIRED_TAB, SALES_COLUMNS, markRequirementsInMail, EVIDENCE_SHOW_MAX, writeSalesList, salesHeaderDiff, SalesHeaderMismatchError, __setSalesSheetsApiForTest } from '../proper/salesList.js';
 import { hasBasicDesignExperience, isOpsCenteredEngineer } from '../proper/basicDesign.js';
 import { mergeUnknownSkillTokens } from '../skillStats.js';
 import { resolveDateText, sanitizeIsoDate, resolveItemDate, jstDateOf } from '../dates.js';
@@ -5379,6 +5379,28 @@ async function salesListRound2Checks(): Promise<void> {
   const simPlan = planSalesUpdate([reSent, unrelated], [header], () => false, (id) => id, simSt.ids, { closedSimilar: simSt.similar, addedAt: stamp });
   check('クローズ済みの照合（案件名が似ている再送）: 似た案件名の候補は足さず、別の案件は足す',
     simSt.similar.length === 1 && simPlan !== null && simPlan.appends.length === 1 && simPlan.appends[0][col('ID')] === 'ownmatch_a_proj_s3');
+
+  // 「ハードルが高い」で見送った案件が別の営業元から再送されたとき戻さない
+  const hPlace = '中央町（常駐・テレワーク不可）';
+  const hReq = 'VBA、単体テストのケース作成(観点の網羅)';
+  const hClosed = (over: Partial<{ engineer: string; reason: string; place: string; required: string }> = {}) => [{ engineer: 'A.A', agency: 'テスト商事', title: '元の案件名の募集です', reason: 'ハードルが高い（スキル・経験不足）', place: hPlace, required: hReq, ...over }];
+  const hit = (over: Parameters<typeof hClosed>[0] = {}, engineer = 'A.A', place = '中央町（常駐）', required = hReq) => hurdleResentProject(engineer, place, required, hClosed(over));
+  check('ハードル再送: 同じ要員・場所の語・必須スキルなら営業元会社・案件名が違っても戻さない', hit());
+  check('ハードル再送: 見送り理由が違う・要員が違う・場所が違う・必須が違う／空なら戻す',
+    !hit({ reason: '勤務地・通勤' }) && !hit({}, 'B.B') && !hit({}, 'A.A', '北町（常駐）') && !hit({}, 'A.A', '中央町（常駐）', 'Java、Spring Boot') && !hit({}, 'A.A', '中央町（常駐）', '') && !hit({ place: '' }) && !hit({ required: '' }));
+  const hHeader = SALES_COLUMNS.map((c) => c.name);
+  const hClosedRow = asSheet(candOf('ownmatch_a_sesmail_h1', '元の案件名の募集です', '案件のご紹介'), { 対応状況: '見送り', 見送り理由: 'ハードルが高い（スキル・経験不足）', 営業元会社: 'テスト商事', 勤務地: hPlace, 必須スキル: hReq });
+  const hSt = closedStateOf([hHeader, hClosedRow]);
+  const hNext = asSheet(candOf('ownmatch_a_proj_h2', '全く違う名前の募集', '別の営業元の案件', new Date(at.getTime() + 3 * 24 * 60 * 60 * 1000)), { 営業元会社: 'サンプル物産', 勤務地: '中央町（常駐）', 必須スキル: hReq }) as unknown as ReturnType<typeof candOf>;
+  const hPlan = () => planSalesUpdate([hNext], [header], () => false, (id) => id, hSt.ids, { closedSimilar: hSt.similar, addedAt: stamp });
+  const hOn = hPlan();
+  const hPrev = process.env.SALES_HURDLE_RESEND_BLOCK;
+  process.env.SALES_HURDLE_RESEND_BLOCK = '0';
+  const hOff = hPlan();
+  if (hPrev === undefined) delete process.env.SALES_HURDLE_RESEND_BLOCK;
+  else process.env.SALES_HURDLE_RESEND_BLOCK = hPrev;
+  check('ハードル再送: closedStateOf の控えから、既定では新しい行として足さず SALES_HURDLE_RESEND_BLOCK=0 なら足す',
+    hSt.similar.length === 1 && hOn !== null && hOn.appends.length === 0 && hOff !== null && hOff.appends.length === 1);
 
   // ===== 氏名を外に出さない =====
   section('要員の氏名: displayName・営業リスト・タブ名・判定の入力に出ない');
