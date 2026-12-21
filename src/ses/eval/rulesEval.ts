@@ -234,7 +234,7 @@ import { GMAIL_AUTHSERV_IDS } from '../../collectors/email.js';
 import { normalizeAddressHeader } from '../mail/ownMail.js';
 import { linkOrContactLike } from '../injection.js';
 import { schemaMismatch } from '../../llm/schemaCheck.js';
-import { isInfraError, extractItems, __setExtractLlmForTest, __estimateExtractionJpyForTest, type RawExtraction } from '../extract.js';
+import { isInfraError, extractItems, __setExtractLlmForTest, __estimateExtractionJpyForTest, splitTextParts, attachmentTextParts, type RawExtraction } from '../extract.js';
 import { touchesGuards } from '../heal/repair.js';
 import { summaryText } from '../notify.js';
 import { proposalAvailableText } from '../proper/extractSkillSheet.js';
@@ -3052,6 +3052,29 @@ async function securityAuditRound3Checks(): Promise<void> {
     ]);
     injected = fromTrick.items.some((i) => i.kind === 'project' && i.project.injectionSuspected === true);
     check('差出人の表示名・添付のファイル名に書かれた指示も検知する', injected, show(fromTrick.items.map((i) => i.kind)));
+
+    // 長い添付は分けて読む: 先頭の回に加えて、続きの部を本文の先頭と一緒に別の回で抽出し、まとめる
+    const seenParts: string[] = [];
+    __setExtractLlmForTest(async (mail) => {
+      const name = mail.attachments[0]?.filename ?? '';
+      seenParts.push(name);
+      const k = /続き (\d+)/.exec(name)?.[1] ?? '0';
+      // 切れ目の行を読み直した続きの部は、前の部と同じ案件を返すことがある（案件名・単金・勤務地が同じなら1つにまとめる）
+      return { projects: [rawProject({ title: `架空の一覧案件${k}` }), ...(k === '0' ? [] : [rawProject({ title: '架空の一覧案件0' })])], engineers: [], injectionSuspected: false } as unknown as RawExtraction;
+    });
+    const longRow = '架空の案件行,Java,60万,東京\n';
+    const bigText = longRow.repeat(Math.ceil(100_000 / longRow.length));
+    const split = await extractItems([{ ...rawMail(), id: 'sesmail_bigattach', receivedAt: now, attachments: [{ filename: 'list.xlsx', mimeType: 'application/vnd.ms-excel', data: '', text: bigText }] }]);
+    const titles = split.items.flatMap((i) => (i.kind === 'project' ? [i.project.title] : []));
+    const ids = split.items.flatMap((i) => (i.kind === 'project' ? [i.project.id] : []));
+    check('長い添付（10万文字）は4万文字ずつ3回に分けて抽出し、続きの部の案件も入る（同じ案件は1つ・IDは重ならない）',
+      seenParts.length === 3 && seenParts[1] === 'list.xlsx（続き 1）' && seenParts[2] === 'list.xlsx（続き 2）' &&
+        titles.join(',') === '架空の一覧案件0,架空の一覧案件1,架空の一覧案件2' && new Set(ids).size === 3, show({ seenParts, titles }));
+    seenParts.length = 0;
+    process.env.SES_ATTACHMENT_MAX_PARTS = '1';
+    await extractItems([{ ...rawMail(), id: 'sesmail_bigattach1', receivedAt: now, attachments: [{ filename: 'list.xlsx', mimeType: 'application/vnd.ms-excel', data: '', text: bigText }] }]);
+    check('SES_ATTACHMENT_MAX_PARTS=1 なら今までどおり先頭の1回だけ', seenParts.length === 1, show(seenParts));
+    delete process.env.SES_ATTACHMENT_MAX_PARTS;
   } finally {
     __setExtractLlmForTest(null);
     delete process.env.SES_HEAL_ENABLED;
@@ -5580,6 +5603,16 @@ async function salesListRound2Checks(): Promise<void> {
   const none = attachmentMaterial('本文', '抜粋', undefined, undefined);
   check('試運転の案件の材料: 添付の文字が無ければ今までどおり（本文・抜粋のまま）。抜粋が空でも添付だけで詳細になる',
     none.body === '本文' && none.detail === '抜粋' && attachmentMaterial('本文', '', '表の文字', []).detail === '【添付より】\n表の文字');
+  const rows = Array.from({ length: 4000 }, (_, i) => `架空案件${i},Java,60万,東京`).join('\n');
+  const sp = splitTextParts(rows, 40_000, 40_000, 3);
+  check('長い添付を分ける: 4万文字ずつ・切れ目の行は次の部の先頭から読み直す・回数の上限で読み残しの印',
+    sp.parts.length > 0 && sp.parts.every((x) => x.length <= 40_000) && sp.parts[0].startsWith('架空案件') && rows.slice(0, 40_000 + 40).includes(sp.parts[0].slice(0, 40)) &&
+      attachmentTextParts(rows, 5).parts.join('').length >= rows.length && attachmentTextParts(rows, 5).rest === false && attachmentTextParts(rows, 1).rest === true &&
+      attachmentTextParts(rows, 1).parts.length === 1 && attachmentTextParts('短い', 5).parts.join() === '短い',
+    show({ n: sp.parts.length, len: rows.length }));
+  const twoTitles = attachmentMaterial('本文', '', `■案件名：架空の基幹開発\nJava\n${'x'.repeat(700)}\n■案件名：架空のインフラ構築\nLinux\n`, ['l.xlsx'], { titles: ['架空の基幹開発', '架空のインフラ構築'], index: 1 });
+  check('試運転の案件詳細: 添付が案件の一覧なら、その案件の部分を【添付より】に入れる（先頭の別の案件にしない）',
+    twoTitles.detail.includes('架空のインフラ構築') && twoTitles.detail.includes('Linux') && !twoTitles.detail.includes('架空の基幹開発'), twoTitles.detail);
 }
 
 // テスト用の最小の PDF（1ページ・Helvetica で1行の文字）。xref は byte offset で正しく組む

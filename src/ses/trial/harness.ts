@@ -64,7 +64,7 @@ interface OutRow {
   kind?: string;
   extraction?: { projects?: unknown[]; engineers?: unknown[]; injectionSuspected?: boolean };
   bodyHead?: string;
-  // 案件メールの添付（表計算）の文字。ses:trial:raw の出力（text）を40000文字まで。読めなかったときは attachmentUnread
+  // 案件メールの添付（表計算・PDF）の文字。ses:trial:raw の出力の text と、長い添付は textParts をつないだもの。読めなかったときは attachmentUnread
   attachmentText?: string;
   attachmentNames?: string[];
   attachmentUnread?: boolean;
@@ -90,7 +90,8 @@ function outRows(base = dir): OutRow[] {
   return rows;
 }
 
-const attach = (r: OutRow, excerpt = '') => attachmentMaterial(r.bodyHead ?? '', excerpt, r.attachmentText, r.attachmentNames);
+const attach = (r: OutRow, excerpt = '', pick?: { titles: string[]; index: number }) =>
+  attachmentMaterial(r.bodyHead ?? '', excerpt, r.attachmentText, r.attachmentNames, pick);
 
 // 配列のはずの欄が配列でない案件の数（抽出の欄ずれの検知）
 function malformedFieldCount(rows: OutRow[]): number {
@@ -131,7 +132,8 @@ function projectsOf(rows: OutRow[]): { projects: Project[]; closed: number; fail
       try {
         const raw = fillAgent(raw0 as AgentFields, r.from, agentIndex) as unknown as typeof raw0;
         const p = buildProject(raw, mail, i, null) as Project;
-        const detail = withListPageLine(attach(r, projectExcerpt(r.bodyHead ?? '', ps.map((x) => (x as { title: string }).title), i)).detail, r.listPageUrl);
+        const titles = ps.map((x) => (x as { title: string }).title);
+        const detail = withListPageLine(attach(r, projectExcerpt(r.bodyHead ?? '', titles, i), { titles, index: i }).detail, r.listPageUrl);
         if (detail) p.detail = detail;
         p.replyTarget = { from: r.from ?? '', to: '', cc: '', subject: r.subject ?? '', messageId: '', references: '' };
         if (r.extraction?.injectionSuspected) p.injectionSuspected = true;

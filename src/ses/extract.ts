@@ -7,7 +7,7 @@ import { inflateSync } from 'zlib';
 import { generateJson, generateJsonWithDocuments, type GenOptions, type PdfDocument } from '../llm/index.js';
 import { LlmOutputError, isTruncationError } from '../llm/errors.js';
 import { estimateCallJpy } from '../llm/pricing.js';
-import { isDemo, extractModel, collectDays, healMaxAttempts, extractModelFallbackActive, logRedact } from './config.js';
+import { isDemo, extractModel, collectDays, healMaxAttempts, extractModelFallbackActive, logRedact, attachmentMaxParts } from './config.js';
 import { withExtractModelFallback } from './extractModelFallback.js';
 import { healLlmCall, type HealAttempt } from './heal/retry.js';
 import { recordFailure, recordSuccess } from './heal/quarantine.js';
@@ -517,7 +517,8 @@ function withInjectionFlag(items: ExtractedItem[], suspected: boolean): Extracte
 // （AIが読まない部分は照合しても意味がなく、上限の無い本文・添付を正規表現にかけると1通で実行時間を使い切らせられる）
 function mailText(mail: SesRawMail): string {
   const attachments = cappedAttachmentTexts(mail).parts.map((p) => p.text);
-  return `${capSubject(mail.subject)}\n${capText(mail.body, MAX_BODY_CHARS).text}\n${attachments.join('\n')}`;
+  const more = continuationMails(mail).mails.map((m) => m.attachments[0]?.text ?? '');
+  return `${capSubject(mail.subject)}\n${capText(mail.body, MAX_BODY_CHARS).text}\n${[...attachments, ...more].join('\n')}`;
 }
 
 // 指示の検知の対象。抽出のAIに渡す差出人・返信先の表示名と添付のファイル名も含める（本文以外に書かれた指示も確かめる）
@@ -650,22 +651,106 @@ function capText(s: string, max: number): { text: string; truncated: boolean } {
   return s.length > max ? { text: `${s.slice(0, max)}\n…（長いため以降を省略）`, truncated: true } : { text: s, truncated: false };
 }
 
-// テキスト化した添付を、1件・合計の上限で切ったもの（抽出の入力と、指示の検知・単金の原文照合で同じ範囲を使う）
-function cappedAttachmentTexts(mail: SesRawMail): { parts: Array<{ filename: string; text: string }>; truncated: boolean } {
+// テキスト化した添付を、1件・合計の上限で切ったもの（抽出の入力と、指示の検知・単金の原文照合で同じ範囲を使う）。
+// covered は添付ごとに最初の1回で読んだ文字数（続きはここから分けて読む）
+function cappedAttachmentTexts(mail: SesRawMail): { parts: Array<{ filename: string; text: string }>; truncated: boolean; covered: number[] } {
   let truncated = false;
   let remaining = MAX_ATTACHMENT_TOTAL_CHARS;
   const parts: Array<{ filename: string; text: string }> = [];
+  const covered: number[] = [];
   for (const a of mail.attachments.filter((x) => x.text)) {
     if (remaining <= 0) {
       truncated = true;
-      break;
+      covered.push(0);
+      continue;
     }
-    const capped = capText(a.text ?? '', Math.min(MAX_ATTACHMENT_CHARS, remaining));
+    const max = Math.min(MAX_ATTACHMENT_CHARS, remaining);
+    const capped = capText(a.text ?? '', max);
     truncated ||= capped.truncated;
     remaining -= capped.text.length;
+    covered.push(Math.min((a.text ?? '').length, max));
     parts.push({ filename: a.filename, text: capped.text });
   }
-  return { parts, truncated };
+  return { parts, truncated, covered };
+}
+
+// 分けて読むとき、切れ目の行を次の部の先頭から読み直すために戻る最大の文字数（表の1行がこれより長ければ切れ目でそのまま分ける）
+const PART_LINE_BACKTRACK = 2000;
+
+// 長い文字を start から max 文字ずつ、最大 count 部に分ける。切れ目は直前の改行まで戻し、途中で切れた行を次の部で丸ごと読む。
+// rest は読み残した文字があるか
+export function splitTextParts(text: string, start: number, max: number, count: number): { parts: string[]; rest: boolean } {
+  const parts: string[] = [];
+  let pos = start;
+  while (pos < text.length && parts.length < count) {
+    const nl = pos > 0 ? text.lastIndexOf('\n', pos - 1) : -1;
+    const from = nl >= 0 && nl >= pos - PART_LINE_BACKTRACK ? nl + 1 : pos;
+    parts.push(text.slice(from, from + max));
+    pos = from + max;
+  }
+  return { parts, rest: pos < text.length };
+}
+
+// 長い添付の文字を、最初の1回で読んだ範囲（先頭 MAX_ATTACHMENT_CHARS 文字）と続きの部に分けたもの（試運転の ses:trial:raw も同じ分け方）
+export function attachmentTextParts(text: string, maxParts = attachmentMaxParts()): { parts: string[]; rest: boolean } {
+  const first = text.slice(0, MAX_ATTACHMENT_CHARS);
+  const more = splitTextParts(text, first.length, MAX_ATTACHMENT_CHARS, Math.max(0, maxParts - 1));
+  return { parts: [first, ...more.parts], rest: more.rest };
+}
+
+// 続きの部の抽出に添える本文の先頭（営業元・単価の注記など、添付だけでは分からない文脈のため）
+const CONTINUATION_BODY_CHARS = 1500;
+
+// 長い添付の続きを読むための、本文の先頭と添付の続き1部だけのメール（1通あたり最初の1回を含めて attachmentMaxParts() 回まで）。
+// rest は回数の上限で読み残した添付があるか
+function continuationMails(mail: SesRawMail): { mails: SesRawMail[]; rest: boolean } {
+  const budget = attachmentMaxParts() - 1;
+  const mails: SesRawMail[] = [];
+  let rest = false;
+  if (budget <= 0) return { mails, rest: cappedAttachmentTexts(mail).truncated };
+  const { covered } = cappedAttachmentTexts(mail);
+  const body = capText(mail.body, CONTINUATION_BODY_CHARS).text;
+  mail.attachments
+    .filter((x) => x.text)
+    .forEach((a, i) => {
+      const text = a.text ?? '';
+      const start = covered[i] ?? 0;
+      if (start >= text.length) return;
+      const left = budget - mails.length;
+      const split = splitTextParts(text, start, MAX_ATTACHMENT_CHARS, Math.max(0, left));
+      rest ||= split.rest;
+      split.parts.forEach((part, k) => {
+        mails.push({
+          ...mail,
+          body,
+          attachments: [{ filename: `${a.filename.slice(0, 200)}（続き ${k + 1}）`, mimeType: a.mimeType, data: '', text: part }],
+        });
+      });
+    });
+  return { mails, rest };
+}
+
+// 続きの部で、切れ目の行を読み直したために同じ案件が2度出たものを除く（案件名・単金・勤務地が同じ）
+function projectKey(p: RawProject): string {
+  return [String(p.title ?? '').replace(/\s+/g, ''), p.rateMin, p.rateMax, String(p.location ?? '').replace(/\s+/g, '')].join('|');
+}
+
+function mergeExtractions(first: RawExtraction, more: RawExtraction[]): RawExtraction {
+  const seen = new Set(first.projects.map(projectKey));
+  const projects = [...first.projects];
+  const engineers = [...first.engineers];
+  let injectionSuspected = first.injectionSuspected === true;
+  for (const m of more) {
+    for (const p of m.projects ?? []) {
+      const k = projectKey(p);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      projects.push(p);
+    }
+    engineers.push(...(m.engineers ?? []));
+    injectionSuspected ||= m.injectionSuspected === true;
+  }
+  return { ...first, projects, engineers, injectionSuspected };
 }
 
 interface PreparedMail {
@@ -747,8 +832,9 @@ function genOptions(attempt: HealAttempt | undefined): GenOptions {
 function estimateExtractionJpy(mail: SesRawMail, attempt: HealAttempt, truncated = false): number {
   const prepared = prepareMail(mail);
   const pdfTokens = prepared.documents.reduce((sum, d) => sum + Math.max(1, Math.round((d.dataBase64.length * 0.75) / 60_000)) * 3000, 0);
-  const inputTokens = EXTRACT_SYSTEM.length + prepared.user.length + pdfTokens;
-  const outputTokens = (truncated ? EXTRACT_MAX_TOKENS : 4000) * attempt.maxTokensFactor;
+  const parts = continuationMails(mail).mails.map((m) => prepareMail(m).user.length);
+  const inputTokens = EXTRACT_SYSTEM.length * (1 + parts.length) + prepared.user.length + parts.reduce((a, b) => a + b, 0) + pdfTokens;
+  const outputTokens = (truncated ? EXTRACT_MAX_TOKENS : 4000) * attempt.maxTokensFactor * (1 + parts.length);
   return estimateCallJpy(attempt.model ?? extractModel(), inputTokens, outputTokens);
 }
 
@@ -774,11 +860,16 @@ async function extractFromMail(mail: SesRawMail, attempt?: HealAttempt): Promise
       `mail ${mail.id}: 添付PDF${prepared.skippedPdfs.length}件を送らずに抽出します（${[...new Set(prepared.skippedPdfs)].join('・')}）`,
     );
   }
-  if (!attempt && prepared.truncated && !logRedact()) console.log(`SES抽出: mail ${logId(mail.id)} は本文・添付が長いため一部を省略して抽出します`);
+  const continuation = continuationMails(mail);
+  const bodyTruncated = mail.body.length > MAX_BODY_CHARS;
+  if (!attempt && !logRedact()) {
+    if (continuation.mails.length > 0) console.log(`SES抽出: mail ${logId(mail.id)} は添付が長いため${continuation.mails.length + 1}回に分けて抽出します`);
+    if (bodyTruncated || continuation.rest) console.log(`SES抽出: mail ${logId(mail.id)} は本文・添付が長いため一部を省略して抽出します`);
+  }
 
   let usedDocuments = prepared.documents.length > 0;
   // 抽出モデルが退役・提供終了で使えなければ、判定用モデルに切り替えて呼び直す（extractModelFallback.ts）
-  const parsed = extractLlmOverride ? await extractLlmOverride(mail, attempt) : await withExtractModelFallback(genOptions(attempt).model ?? extractModel(), async (model) => {
+  const first = extractLlmOverride ? await extractLlmOverride(mail, attempt) : await withExtractModelFallback(genOptions(attempt).model ?? extractModel(), async (model) => {
     const opts = { ...genOptions(attempt), model };
     try {
       const documents = usedDocuments ? prepared.documents : [];
@@ -791,6 +882,18 @@ async function extractFromMail(mail: SesRawMail, attempt?: HealAttempt): Promise
       return generateJson<RawExtraction>(EXTRACT_SYSTEM, prepared.user, EXTRACT_SCHEMA, opts);
     }
   });
+  // 長い添付の続き（PDFは付けない）。1部でも失敗すればこのメールの抽出は失敗とし、自動修復・次回の実行で読み直す（一部の案件だけで処理済みにしない）
+  const more: RawExtraction[] = [];
+  for (const part of continuation.mails) {
+    more.push(
+      extractLlmOverride
+        ? await extractLlmOverride(part, attempt)
+        : await withExtractModelFallback(genOptions(attempt).model ?? extractModel(), (model) =>
+            generateJson<RawExtraction>(EXTRACT_SYSTEM, prepareMail(part).user, EXTRACT_SCHEMA, { ...genOptions(attempt), model }),
+          ),
+    );
+  }
+  const parsed = mergeExtractions(first, more);
 
   const text = mailText(mail);
   // PDFの中身はここでは読めないため、PDFを渡したときは単金の原文照合を省く（範囲の検証は常に行う）
@@ -966,10 +1069,12 @@ const EXCERPT_CUT_MARK = '…（以下略）';
 // 引用行（>）は除き、署名の区切り線で打ち切り、長すぎれば EXCERPT_MAX 文字で切る
 export function projectExcerpt(body: string, titles: string[], index: number): string {
   const lines = body.replace(/\r\n?/g, '\n').split('\n').filter((l) => !/^\s*>/.test(l));
+  // 空白を除いた行は1度だけ作る（分けて読んだ長い添付の一覧では、案件の数×行の数だけ照らすため）
+  const squashed = lines.map((l) => l.replace(/\s+/g, ''));
   const lineOf = (title: string, from: number): number => {
     const t = title.replace(/\s+/g, '');
     if (t.length < 4) return -1;
-    for (let i = from; i < lines.length; i++) if (lines[i].replace(/\s+/g, '').includes(t)) return i;
+    for (let i = from; i < lines.length; i++) if (squashed[i].includes(t)) return i;
     return -1;
   };
   let start = lineOf(titles[index] ?? '', 0);
