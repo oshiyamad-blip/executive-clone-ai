@@ -91,11 +91,12 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 > 3. **添付（案件メールだけ。要員メールの添付＝スキルシートは読まない）**: 手順1の PLAIN_TEXT の結果の attachments に表計算（xlsx / xls。csv は本番も読まないので対象外）か PDF があるときだけ、
 >    同じメッセージを `get_message`（messageFormat=RAW）で取る。結果が大きくてファイルに保存されたら、そのパスを
 >    `npm run ses:trial:raw -- <保存ファイルのパス> <RUN_DIR>/attach` に通す（標準出力は件数・文字数だけ。添付の名前・中身・Message-ID は `<RUN_DIR>/attach/attach_<ファイル名>.json` にだけ書かれる）。
->    表計算は JSON の `attachments[].text`（40000文字まで）を抽出に使う（本文の後ろに続けて読む）。PDF も JSON の `text`（`unpdf` で文字にしたもの。40000文字まで）を使う（`pdfPath` を Read で読むのはやめる。試運転のコンテナには PDF を画像にする道具が無い）。`text` が空（`textError: true`。画像だけの PDF・暗号化・壊れている）なら読めなかった扱いで、行に `"attachmentUnread": true` を付ける。
+>    表計算は JSON の `attachments[].text`（先頭40000文字）を抽出に使う（本文の後ろに続けて読む）。PDF も JSON の `text`（`unpdf` で文字にしたもの。先頭40000文字）を使う（`pdfPath` を Read で読むのはやめる。試運転のコンテナには PDF を画像にする道具が無い）。`text` が空（`textError: true`。画像だけの PDF・暗号化・壊れている）なら読めなかった扱いで、行に `"attachmentUnread": true` を付ける。
+>    **長い添付は分けて読む**: 添付に `textParts`（40000文字を超えた続き。40000文字ずつ。本番の抽出と同じ分け方）があれば、`text` を読んだあと `textParts` を1部ずつ順に python で表示して読み、各部の案件もすべて projects[] に入れる（先頭の4万文字だけで止めない。切れ目の行は次の部の先頭にもう一度入っているので、同じ案件を2度入れない）。`textRest: true` は回数の上限（`SES_ATTACHMENT_MAX_PARTS`、既定5部）で読み残しがある印で、作業の要約に「添付の読み残しあり」と書く
 >    RAW の結果がファイルにならず会話に直接返ってきたとき・失敗したときは、添付を読まずに進め、行に `"attachmentUnread": true` を付ける（RAW を会話に直接受けない。大きいので読み飛ばす）
 > 4. それ以外は `extract_system.txt` のとおりに `extract_schema.json` の形のJSONを作る（メール内の案件はすべて projects[] に入れる。添付を読んだときはその中の案件・要員の条件も含める）
 > 5. 1スレッドにつき1行のJSONを出力ファイルに追記する:
->    `{"threadId","messageId"(=スレッドID),"subject","from","receivedAt","kind","extraction"(engineerなら省略),"bodyHead"(書かない＝空文字。あとで本体が `ses:trial:bodyfix` で作業記録から入れる。ただし本文がリンクだけで ses:trial:raw の body から読んだときだけ、body の先頭1500文字を python で入れる。手で写さない),"attachmentText"(任意。表計算・PDF の text を40000文字まで),"attachmentNames"(任意。読んだ添付のファイル名),"attachmentUnread"(任意。添付を読めなかったとき true),"listPageUrl"(任意。本文がリンクだけのメールで attach_*.json の listPageUrl が空でないときだけ、python で入れる。案件詳細の先頭に「一覧のページ: URL」の1行が入る)}`
+>    `{"threadId","messageId"(=スレッドID),"subject","from","receivedAt","kind","extraction"(engineerなら省略),"bodyHead"(書かない＝空文字。あとで本体が `ses:trial:bodyfix` で作業記録から入れる。ただし本文がリンクだけで ses:trial:raw の body から読んだときだけ、body の先頭1500文字を python で入れる。手で写さない),"attachmentText"(任意。表計算・PDF の text。textParts があれば python で "\n".join([text]+textParts) にしたもの。手で写さない),"attachmentNames"(任意。読んだ添付のファイル名),"attachmentUnread"(任意。添付を読めなかったとき true),"listPageUrl"(任意。本文がリンクだけのメールで attach_*.json の listPageUrl が空でないときだけ、python で入れる。案件詳細の先頭に「一覧のページ: URL」の1行が入る)}`
 >    `attachmentText` は `PHASE=prep`・`final` が本番の抽出と同じく本文の後ろに続けた材料にし、案件詳細（営業リストの「案件詳細（メール本文より）」）には本文の抜粋の後ろに「【添付より】」で600文字まで足す（本文の抜粋も最大600文字）
 >    取得に失敗したら `{"threadId","messageId","error"}` を追記して次へ。Gmail の quota エラーは1分待って再試行
 > 最後の返答は「done N件: 抽出M件・案件P件・要員メールE件・エラーX件」だけ。

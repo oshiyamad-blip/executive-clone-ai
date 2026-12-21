@@ -884,6 +884,11 @@ export function extEngineerLookbackDays(): number {
   return envNum('EXT_ENGINEER_LOOKBACK_DAYS', 7, { min: 1, int: true });
 }
 
+// 長い添付（表計算・PDF の文字）を分けて読むときの、1通あたりの抽出の回数の上限（最初の1回を含む）。1 で分けない（今までどおり先頭だけ）
+export function attachmentMaxParts(): number {
+  return envNum('SES_ATTACHMENT_MAX_PARTS', 5, { min: 1, max: 10, int: true });
+}
+
 // 案件単価が希望よりこの額（万円/月）以上高く、必須に「近い経験」か年数不足がある組は優先度 C に下げる（営業の見送りと重なる型）。0 で無効
 export function properHighRateGapMan(): number {
   return envNum('PROPER_HIGH_RATE_GAP_MAN', 15, { min: 0 });
