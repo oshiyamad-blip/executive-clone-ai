@@ -7181,6 +7181,21 @@ function labelOutcomeChecks(): void {
   const miss = outcomeOf(rows([...base, ['クローズ', ''], ['見送り', '募集終了'], ['見送り', '募集終了']]));
   check('提案済以降が 0 なら 0% で目標未達（クローズ・見送りは提案済以降に数えない）', miss.proposed === 0 && miss.proposedPct === 0 && miss.targetMet === false && miss.skippedPct === 10 && miss.skipReasons['募集終了'] === 2, show(miss));
   const lines = formatResult({ counts: { pairs: 0, withSales: 0, withMemo: 0, excludedNoEngineer: 0, skippedLines: 0, byEngineer: {}, byVerdict: {}, byPriority: {} }, recall: { ai: { total: 0, kept: 0, ratePct: null, missed: [] }, sales: { total: 0, kept: 0, ratePct: null, missed: [] }, negative: { total: 0, kept: 0, ratePct: null } }, outcome: miss, priority: null }, null).join('\n');
+  const hist = (key: string, status: string, seenAt: string): LabelSales => ({ key, seenAt, tab: '全体', status, skipReason: status === '見送り' ? '募集終了' : '', check: '', checkMemo: '', priority: 'B' });
+  const histDir = mkdtempSync(join(tmpdir(), 'ses-labels-history-'));
+  try {
+    appendLabels(histDir, { sales: [hist('a', '提案済', '2026-10-01'), hist('b', '未着手', '2026-10-01')] });
+    appendLabels(histDir, { sales: [hist('a', 'クローズ', '2026-10-02'), hist('b', '見送り', '2026-10-02')] });
+    const latest = latestSales(readLabelStore(histDir).sales);
+    const a = latest.get('a');
+    const b = latest.get('b');
+    const after = outcomeOf([...latest.values()]);
+    check('提案済のあとクローズになった組は提案済に数え営業正例。未着手→見送りは数えない', after.proposed === 1 && a?.status === 'クローズ' && isSalesPositive(a) && !isSalesPositive(b), show(after));
+    check('履歴で数えても見送りの内訳は最新の行のまま。保存した行に proposed は無い',
+      after.skipped === 1 && after.skipReasons['募集終了'] === 1 && !readFileSync(join(histDir, 'sales.jsonl'), 'utf8').includes('proposed'), show(after));
+  } finally {
+    rmSync(histDir, { recursive: true, force: true });
+  }
   check('表示に目標と「目標未達」が出る。載せた組が無ければ判定しない（null）', lines.includes('目標 5%') && lines.includes('目標未達') && outcomeOf([]).targetMet === null);
 }
 
