@@ -31,6 +31,7 @@ export interface LabelSales {
   checkMemo: string;
   priority: string;
   memo?: string; // 営業リストの「メモ」列。古い行には無い
+  proposed?: boolean; // 保存しない。latestSales が履歴から付ける
 }
 export interface LabelStore { pairs: LabelPair[]; engineers: LabelEngineer[]; sales: LabelSales[]; skipped: number; }
 
@@ -86,13 +87,17 @@ export function readFbExcludeIds(dir: string): Set<string> {
   }
 }
 
-// key ごとに seenAt が最新の行（同時刻は後に書かれた行）
+// key ごとに seenAt が最新の行（同時刻は後に書かれた行）。
+// 提案済のあとクローズ・見送りになった組も提案まで進んだ実績なので、履歴にあれば proposed を付ける
 export function latestSales(sales: LabelSales[]): Map<string, LabelSales> {
   const latest = new Map<string, LabelSales>();
+  const proposed = new Set<string>();
   for (const s of sales) {
+    if (isProposed(s)) proposed.add(s.key);
     const cur = latest.get(s.key);
     if (!cur || s.seenAt >= cur.seenAt) latest.set(s.key, s);
   }
+  for (const key of proposed) latest.set(key, { ...(latest.get(key) as LabelSales), proposed: true });
   return latest;
 }
 
@@ -307,13 +312,14 @@ export function writeBackupFiles(
 
 export const GOOD_STATUSES = ['提案済', '面談調整', '面談済', '成約'];
 export const PROPOSED_OR_LATER = GOOD_STATUSES;
+export const isProposed = (s: Pick<LabelSales, 'status' | 'proposed'>): boolean => s.proposed === true || PROPOSED_OR_LATER.includes(s.status);
 export const PRIORITY_NONE = '（候補外）';
 export const isGoodCheck = (check: string) => /^[◎○]/.test(check.trim());
 // 試運転で Claude が付けたチェックか（精度メモの先頭の印。salesList.ts の CLAUDE_CHECK_MEMO_PREFIX と同じ）
 export const isClaudeCheck = (checkMemo: string) => checkMemo.trim().startsWith('（Claude確認）');
 // 営業正例: 営業の◎○か提案済以降の対応状況。Claude の◎○は営業の評価ではないので数えない
-export const isSalesPositive = (s: Pick<LabelSales, 'check' | 'checkMemo' | 'status'> | undefined): boolean =>
-  Boolean(s) && ((!isClaudeCheck(s?.checkMemo ?? '') && isGoodCheck(s?.check ?? '')) || GOOD_STATUSES.includes(s?.status ?? ''));
+export const isSalesPositive = (s: Pick<LabelSales, 'check' | 'checkMemo' | 'status' | 'proposed'> | undefined): boolean =>
+  Boolean(s) && ((!isClaudeCheck(s?.checkMemo ?? '') && isGoodCheck(s?.check ?? '')) || isProposed({ status: s?.status ?? '', proposed: s?.proposed }));
 
 export interface RecallTally { total: number; kept: number; missed: string[]; }
 export interface PrefilterRecall { ai: RecallTally; sales: RecallTally; negative: RecallTally; noEngineer: number; }

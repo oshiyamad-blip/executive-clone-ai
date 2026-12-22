@@ -11,7 +11,7 @@ import { salesPriorityOf, salesPriorityWithoutHighRateRule, salesPriorityWithout
 import { jstDateOf } from '../dates.js';
 import { commuteDistanceOf } from '../commute.js';
 import {
-  labelsDir, readLabelStore, latestSales, type LabelSales, prefilterRecall, isClaudeCheck, reviveProject, PRIORITY_NONE, PROPOSED_OR_LATER,
+  labelsDir, readLabelStore, latestSales, type LabelSales, prefilterRecall, isClaudeCheck, reviveProject, PRIORITY_NONE, isProposed,
   type LabelPair, type PrefilterRecall,
 } from './labels.js';
 import type { Project, ProperEngineer } from '../../types/index.js';
@@ -70,8 +70,8 @@ export function commuteDistribution(rows: CommuteRow[]): CommuteDistribution {
   return out;
 }
 
-export function outcomeOf(listed: Array<Pick<LabelSales, 'status' | 'skipReason'>>): OutcomeResult {
-  const proposed = listed.filter((s) => PROPOSED_OR_LATER.includes(s.status)).length;
+export function outcomeOf(listed: Array<Pick<LabelSales, 'status' | 'skipReason' | 'proposed'>>): OutcomeResult {
+  const proposed = listed.filter(isProposed).length;
   const skippedRows = listed.filter((s) => s.status === SALES_SKIPPED_STATUS);
   const skipReasons: Record<string, number> = {};
   for (const s of skippedRows) bump(skipReasons, s.skipReason.trim() || NO_SKIP_REASON);
@@ -194,21 +194,21 @@ export async function evaluateLabels(dir: string): Promise<LabelsEvalResult> {
       compared += 1;
       if (highRateDropped.has(p.key)) {
         highRateRule.dropped += 1;
-        if (PROPOSED_OR_LATER.includes(s.status)) {
+        if (isProposed(s)) {
           highRateRule.droppedProposed += 1;
           highRateRule.proposedKeys.push(p.key);
         }
       }
       if (basicDesignDropped.has(p.key)) {
         basicDesignRule.dropped += 1;
-        if (PROPOSED_OR_LATER.includes(s.status)) {
+        if (isProposed(s)) {
           basicDesignRule.droppedProposed += 1;
           basicDesignRule.proposedKeys.push(p.key);
         }
       }
       if (hurdleDropped.has(p.key)) {
         hurdleRule.dropped += 1;
-        if (PROPOSED_OR_LATER.includes(s.status)) {
+        if (isProposed(s)) {
           hurdleRule.droppedProposed += 1;
           hurdleRule.proposedKeys.push(p.key);
         }
@@ -225,7 +225,7 @@ export async function evaluateLabels(dir: string): Promise<LabelsEvalResult> {
         row.checked += 1;
       }
       if (s.skipReason.trim()) bump(row.reasons, s.skipReason.trim());
-      if (PROPOSED_OR_LATER.includes(s.status)) row.proposed += 1;
+      if (isProposed(s)) row.proposed += 1;
     }
     for (const row of Object.values(rows)) row.validityPct = pct((row.checks['◎'] ?? 0) + (row.checks['○'] ?? 0), row.checked);
     claude.validityPct = pct(claude.good, claude.checked);
@@ -260,7 +260,7 @@ export function formatResult(res: LabelsEvalResult, base: LabelsEvalResult | nul
   if (rc.sales.missed.length > 0) lines.push(`  落ちた営業正例（最大${MISSED_MAX}件）: ${rc.sales.missed.join(', ')}`);
   const oc = res.outcome;
   lines.push('', '■ 載せた行の結果（営業リストに載せた組＝営業の評価がある組）');
-  lines.push(`  提案済以降: ${oc.proposed}/${oc.listed} = ${fmt(oc.proposedPct)}（目標 ${oc.targetPct}%）${oc.targetMet === null ? '' : oc.targetMet ? ' 目標達成' : ' 目標未達'}`);
+  lines.push(`  提案済以降: ${oc.proposed}/${oc.listed} = ${fmt(oc.proposedPct)}（目標 ${oc.targetPct}%）（あとでクローズ・見送りになった組も含む）${oc.targetMet === null ? '' : oc.targetMet ? ' 目標達成' : ' 目標未達'}`);
   lines.push(`  見送り: ${oc.skipped}/${oc.listed} = ${fmt(oc.skippedPct)}`);
   for (const [reason, n] of Object.entries(oc.skipReasons).sort(([a], [b]) => a.localeCompare(b))) lines.push(`      見送り理由 ${reason}: ${n}`);
   const cm = res.commute;
