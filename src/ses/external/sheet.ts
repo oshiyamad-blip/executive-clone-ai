@@ -1,6 +1,7 @@
 // 外部マッチ（試行）: 営業リストの別タブ「外部マッチ」の列・優先度・行の組み立て（純関数）。「全体」タブには混ぜない
 import { checkReasonLines, markRequirementsInMail, jstLabel, SALES_PRIORITIES } from '../proper/salesList.js';
 import { commuteNoteOf } from '../commute.js';
+import { interviewPassedNote, withRowNotes } from '../rowNotes.js';
 import type { Engineer, ProperJudgment, Project } from '../../types/index.js';
 
 export const EXT_TAB = '外部マッチ';
@@ -66,7 +67,7 @@ export function extRowOf(x: ExtRowInput): Array<string | number> {
   row[COL['勤務地']] = p.location;
   row[COL['開始']] = p.startPeriod;
   row[COL['判定理由']] = [`やること: ${j.work}`, j.levelFit ? `レベル: ${j.levelFit}` : ''].filter(Boolean).join('\n');
-  row[COL['確認すること']] = confirm.join('\n');
+  row[COL['確認すること']] = withRowNotes(confirm.join('\n'), [interviewPassedNote(`${p.replyTarget?.subject ?? ''}\n${p.detail ?? ''}`, p.receivedAt, x.addedAt)]);
   row[COL['対応状況']] = EXT_STATUS_NEW;
   row[COL['案件の営業元会社']] = p.agentCompany;
   row[COL['案件の担当者']] = p.agentContact;

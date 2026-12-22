@@ -951,6 +951,11 @@ export function extMaxCommuteMin(): number {
   return envNum('EXT_MAX_COMMUTE_MIN', 90, { min: 0 });
 }
 
+// 外部マッチで同じ案件に載せる人数の上限。0 で無効
+export function extMaxPerProject(): number {
+  return envNum('EXT_MAX_PER_PROJECT', 3, { min: 0, int: true });
+}
+
 // 案件の必須に性別の指定があるとき、合わない性別の自社社員を判定に回さない。false/0 で無効（既定は有効）
 export function properGenderGate(): boolean {
   const v = env('PROPER_GENDER_GATE').toLowerCase();

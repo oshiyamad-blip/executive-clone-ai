@@ -9,6 +9,7 @@
 // - 「見送り」「クローズ」の行は次の更新で「クローズ済み」へ移す（成約は全体に残す）。見送り理由「募集終了」はその案件の他の要員の行にも及ぶ
 // - 要員一覧: いま営業している要員（稼働可）を、候補が0件の要員も含めて1行ずつ（稼働開始・希望単価・スキル・本人の希望・候補数）
 // - 精度チェック: 営業が候補ごとに「合っていたか」を付け、「精度集計」タブが優先度・要員ごとの妥当率を数式で出す（AI判定の精度の測定）
+import { interviewPassedNote, startMismatchNote, withRowNotes } from '../rowNotes.js';
 import { google, type sheets_v4 } from 'googleapis';
 import { GOOGLE_REQUEST_TIMEOUT_MS, withGoogleRetry, columnLetter, quoteTab } from '../../database/sheetBook.js';
 import { properBasicDesignStrict, properHighRateGapMan, properHurdleRules, properIdlePriority, properSalesSpreadsheetId, salesExpiredKeep, salesHurdleResendBlock, salesKeepHours, salesMinPriority } from '../config.js';
@@ -364,6 +365,12 @@ export function salesRowOf(c: ProperCandidate, project: Project | undefined, now
   // 通勤距離の印（確認事項に足すだけ。優先度・載せる載せないは変えない）
   const commuteNote = project ? commuteNoteOf(project, [c.engineerResidence ?? '']) ?? '' : '';
   row[COL['確認事項']] = [unmet.length > 0 ? `要確認: 経験の無い必須があります（${unmet.join('、')}）` : '', basicNote, confirm, idleNote, commuteNote].filter(Boolean).join('\n');
+  if (project) {
+    row[COL['確認事項']] = withRowNotes(String(row[COL['確認事項']]), [
+      startMismatchNote(project.startPeriod, c.engineerAvailableFrom, project.receivedAt),
+      interviewPassedNote(`${project.replyTarget?.subject ?? ''}\n${project.detail ?? ''}`, project.receivedAt, now),
+    ]);
+  }
   row[COL['判定の理由']] = checkReasonLines(c.judgment?.checks ?? []);
   row[COL['ID']] = c.id;
   if (project) {

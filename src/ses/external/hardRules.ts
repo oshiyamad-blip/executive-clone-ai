@@ -2,6 +2,7 @@
 // 迷うときは外さない（不明は通す）。判定の根拠は文面にあるものだけ
 import { ageLimitOf } from '../match.js';
 import { isFullRemoteLocation, normalizePrefecture, wideRegionOf } from '../prefecture.js';
+import { engineerMaxAttend, projectAttend, remoteMismatch } from '../remoteFit.js';
 import type { Engineer, Project } from '../../types/index.js';
 
 export type HardRule = 'nationality' | 'utilization' | 'remote' | 'hybrid' | 'age' | 'area';
@@ -112,7 +113,7 @@ export function ageOverLimit(age: number | null | undefined, text: string): numb
   return limit !== null && age > limit ? limit : null;
 }
 
-type EngineerLike = Pick<Engineer, 'age' | 'utilization'> & Partial<Pick<Engineer, 'businessFlow' | 'skills' | 'residence' | 'availableDate' | 'prefecture'>>;
+type EngineerLike = Pick<Engineer, 'age' | 'utilization'> & Partial<Pick<Engineer, 'businessFlow' | 'skills' | 'residence' | 'availableDate' | 'prefecture' | 'remoteWish' | 'replyTarget'>>;
 type ProjectLike = Pick<Project, 'title' | 'businessFlow' | 'remote'> & Partial<Pick<Project, 'detail' | 'location' | 'prefecture'>>;
 
 // --- 5. 勤務地と住まい ---
@@ -138,7 +139,10 @@ export function externalHardMismatches(e: EngineerLike, mailText: string, p: Pro
   const out: HardMismatch[] = [];
   if (projectForbidsForeign(pText) && engineerIsForeign(eText)) out.push({ rule: 'nationality', reason: '案件は外国籍不可・要員は外国籍' });
   if (engineerPartTime(e, eText) && !projectAllowsPartTime(pText)) out.push({ rule: 'utilization', reason: '要員は常時稼働でなく、案件は稼働の減を許していない' });
-  if (engineerNeedsFullRemote(eText) && projectNeedsAttendance(pText, p.remote)) out.push({ rule: 'remote', reason: '要員はフルリモート必須・案件は出社が要る' });
+  const attendText = [e.replyTarget?.subject ?? '', eText].join('\n');
+  if ((engineerNeedsFullRemote(eText) && projectNeedsAttendance(pText, p.remote)) || remoteMismatch(engineerMaxAttend(attendText, e.remoteWish), projectAttend(p, pText))) {
+    out.push({ rule: 'remote', reason: '要員はフルリモート希望・案件は月1〜2回より多い出社が要る' });
+  }
   if (engineerNeedsHybrid(eText) && projectHasNoRemote(pText, p.remote)) out.push({ rule: 'hybrid', reason: '要員は在宅のある働き方が必須・案件は出社のみ' });
   const limit = ageOverLimit(e.age, pText);
   if (limit !== null) out.push({ rule: 'age', reason: `案件の年齢上限${limit}歳を超える（${e.age}歳）` });

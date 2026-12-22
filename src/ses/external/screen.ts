@@ -31,7 +31,7 @@ export function extInitials(name: string): string {
 const TITLE_HEAD = 12;
 const TITLE_MIN = 6;
 
-function sameTitle(a: string, b: string): boolean {
+export function sameTitle(a: string, b: string): boolean {
   if (!a || !b) return false;
   if (a === b) return true;
   if (a.length < TITLE_MIN || b.length < TITLE_MIN) return false;
