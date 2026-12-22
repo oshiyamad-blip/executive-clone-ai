@@ -305,6 +305,12 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 提携先の要員メールの要員 × すでに抽出した他社の案件を、少数だけ AI 判定して営業リストの別タブ「外部マッチ」に足す試行。「全体」タブには混ぜない。
 
 1. 抽出（手順1）: 要員メール（kind=engineer）も `extraction.engineers` を埋める（本番の要員の項目の形。所属・商流・再委託の条件の原文は `businessFlow`、無ければ空文字）。`extraction` が無い行は無視される。
+1b. **片付け（毎回、`ext_prep` と外部マッチの書き込みの前）**: 営業が閉じた行・手を付けないまま古くなった行を「外部マッチ_控え」タブへ移す。
+   1. 「外部マッチ」の A1:AE を `ext_sheet.json`、「外部マッチ_控え」の A1:AF を `ext_archive.json`（どちらも `{"values": [[見出し…], …行]}`）に読む。控えのタブが無ければ、見出し（`src/ses/external/tidy.ts` の `EXT_ARCHIVE_HEADER`＝`EXT_HEADER` ＋ AF「控えた理由」）で作る
+   2. `PHASE=ext_tidy` → `ext_tidy.json`（`archiveRows`・`deleteRowsDesc`・`appendValues`・`ids`・`counts`・`kept`）。移すのは、対応状況が「見送り」「クローズ」の行、見送り理由「募集終了」の行と同じ案件の未着手で人の入力が無い行（募集終了）、未着手（空も含む）で人の入力（見送り理由・担当営業・メモ・精度チェック・精度メモ）がすべて空のまま追加日時から `EXT_KEEP_HOURS`（既定72、0で期限切れにしない）時間以上たった行（期限切れ）。提案済・面談調整・面談済・成約の行と、追加日時が読めない行は残す
+   3. `appendValues` を控えのタブの下に足し、読み戻して ID と行数を確かめる。**確かめられるまで行を消さない**。営業の入力列は書き換えない（行ごと値を写すだけ）
+   4. 「外部マッチ」の `deleteRowsDesc` の行を、並びのとおり下から `deleteDimension` で消す
+   5. 「外部マッチ」と「外部マッチ_控え」を読み直して `ext_sheet.json`・`ext_archive.json` を作り直す（`ext_existing_ids.json` も読み直した値から作る）。控えの ID は `ext_prep` が候補に戻さず、`ext_final` は控えの No の最大より後ろから採番する
 2. `PHASE=prep` のあとに `PHASE=ext_prep`（`RUN_DIR` は同じ）。入力は任意で、無ければ空として扱う:
    - `ext_existing_ids.json`: シートの「外部マッチ」タブの ID 列（`ext_<要員ID>_<案件ID>`）の配列。読み戻した値から作る
    - `ext_state.json`: `{"addedToday": n}`（今日 JST にすでに判定した組の数）

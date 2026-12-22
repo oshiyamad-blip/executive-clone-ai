@@ -14,6 +14,7 @@
 //                  増えた組は labels_backup.tsv に書く（LABELS_BACKUP_ALL=1 でストア全体を labels_backup_NN.tsv に分けて書く）
 //   PHASE=ext_prep  外部マッチ（試行）: 提携先の要員メール × 他社の案件 → 判定に回す少数の組（ext/pairs.json・system_<キー>.txt・meta.json）
 //   PHASE=ext_final 外部マッチ: ext/judged_<キー>.json → 「外部マッチ」タブへの追記（ext_writes.json・ext_notify.json）
+//   PHASE=ext_tidy  外部マッチの片付け: 「外部マッチ」タブの今の値 → 控えのタブへ移す行と消す行番号（ext_tidy.json）
 //   PHASE=labels_verify  labels_backup*.tsv と backup_readback/*.txt（Drive から読み戻したもの）を突き合わせる
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -36,12 +37,13 @@ import { planSalesUpdate, maxNoOf, salesPriorityOf, salesRowOf, staffListValues,
 import { bodyHeadShortPct, quoteMissingPct, type GapJudgment } from './bodyHeadGap.js';
 import { buildEngineer, type RawEngineer } from '../extract.js';
 import { dedupeEngineers } from '../store.js';
-import { extDailyCap, extEngineerLookbackDays, extPerRun } from '../config.js';
+import { extDailyCap, extEngineerLookbackDays, extKeepHours, extPerRun } from '../config.js';
 import { extOwnEngineer, extKeyOf } from '../external/profile.js';
 import { selectExternalPairs, extPairId, extTitleKey, extPersonKey } from '../external/select.js';
 import { normalizeExtJudgment } from '../external/judgmentShape.js';
 import { externalHardMismatch } from '../external/hardRules.js';
 import { EXT_HEADER, EXT_LAST_COLUMN, EXT_TAB, extHeaderRow, extPriorityOf, extRowOf, nextExtRow } from '../external/sheet.js';
+import { EXT_ARCHIVE_HEADER, EXT_ARCHIVE_TAB, archiveRowValues, nextExtNo, planExtTidy } from '../external/tidy.js';
 import type { Engineer, Project, ProperEngineer, SesRawMail } from '../../types/index.js';
 
 const dir = process.env.RUN_DIR as string;
@@ -690,15 +692,24 @@ if (phase === 'prompts') {
   const existingIds = new Set(has('ext_existing_ids.json') ? read<string[]>('ext_existing_ids.json') : []);
   const addedToday = has('ext_state.json') ? Number(read<{ addedToday?: number }>('ext_state.json').addedToday ?? 0) || 0 : 0;
   // 「外部マッチ」タブの行の人のキー×案件名（要員メールの再送で要員IDが変わった同じ人の組を選ばない）
+  // 控えのタブへ移した行も、候補に戻さず同じ人×案件名の照合に含める
+  const archive = has('ext_archive.json') ? read<{ values?: string[][] }>('ext_archive.json').values ?? [] : [];
+  const archiveIdAt = (archive[0] ?? []).indexOf('ID');
+  if (archiveIdAt >= 0) {
+    for (const r of archive.slice(1)) {
+      const id = String(r[archiveIdAt] ?? '').trim();
+      if (id) existingIds.add(id);
+    }
+  }
   let sheetPersonTitles: Array<{ person: string; title: string }> | undefined;
-  if (has('ext_sheet.json')) {
-    const sv = read<{ values?: string[][] }>('ext_sheet.json').values ?? [];
+  for (const sv of [has('ext_sheet.json') ? read<{ values?: string[][] }>('ext_sheet.json').values ?? [] : [], archive]) {
     const head = sv[0] ?? [];
     const ci = head.indexOf('要員');
     const ai = head.indexOf('要員の営業元メール');
     const ti = head.indexOf('案件名');
     if (ci >= 0 && ai >= 0 && ti >= 0) {
-      sheetPersonTitles = sv.slice(1).map((r) => ({ person: extPersonKey(String(r[ci] ?? ''), String(r[ai] ?? '')), title: extTitleKey(String(r[ti] ?? '')) })).filter((x) => x.person && x.title);
+      const found = sv.slice(1).map((r) => ({ person: extPersonKey(String(r[ci] ?? ''), String(r[ai] ?? '')), title: extTitleKey(String(r[ti] ?? '')) })).filter((x) => x.person && x.title);
+      sheetPersonTitles = [...(sheetPersonTitles ?? []), ...found];
     }
   }
   const sel = selectExternalPairs({ projects: kept, engineers: engs, now, existingIds, judgedTitleKeys, sheetPersonTitles, addedToday, perRun: extPerRun(), dailyCap: extDailyCap(), mailTextOf: (e) => bodyOf.get(e.id) ?? '' });
@@ -741,7 +752,7 @@ if (phase === 'prompts') {
   let dropped = 0;
   let hardDropped = 0;
   let highRateDropped = 0;
-  let nextNo = next.no;
+  let nextNo = nextExtNo(next.no, has('ext_archive.json') ? read<{ values?: string[][] }>('ext_archive.json').values ?? [] : []);
   let nextRow = next.row;
   const counts = { A: 0, B: 0 };
   for (const [key, m] of Object.entries(meta)) {
@@ -790,6 +801,27 @@ if (phase === 'prompts') {
   writeFileSync(join(dir, 'ext_writes.json'), JSON.stringify(writes));
   writeFileSync(join(dir, 'ext_notify.json'), JSON.stringify(notify, null, 1));
   console.log(JSON.stringify({ judged, normalized, appended: writes.length, A: counts.A, B: counts.B, dropped, hardDropped, highRateDropped }));
+} else if (phase === 'ext_tidy') {
+  const values = read<{ values?: string[][] }>('ext_sheet.json').values ?? [];
+  const archive = has('ext_archive.json') ? read<{ values?: string[][] }>('ext_archive.json').values ?? [] : [];
+  // 行は列の位置のまま控えへ写すので、並びが違うときは何も動かさない
+  for (const [tab, got, want] of [[EXT_TAB, values, EXT_HEADER], [EXT_ARCHIVE_TAB, archive, EXT_ARCHIVE_HEADER]] as const) {
+    if (got.length > 0 && (got[0].length !== want.length || got[0].some((h, i) => h !== want[i]))) {
+      throw new Error(`「${tab}」タブの見出しが今の列の並びと違います（シート ${got[0].length}列・今の並び ${want.length}列）`);
+    }
+  }
+  const nowLabel = jstLabel(now);
+  const plan = planExtTidy(values, nowLabel, extKeepHours());
+  const archiveRows = plan.archive.map((a) => a.row);
+  writeFileSync(join(dir, 'ext_tidy.json'), JSON.stringify({
+    archiveRows,
+    deleteRowsDesc: [...archiveRows].reverse(),
+    appendValues: plan.archive.map((a) => archiveRowValues(values[a.row - 1], a.reason, nowLabel)),
+    ids: plan.archive.map((a) => a.id),
+    counts: plan.counts,
+    kept: plan.kept,
+  }));
+  console.log(JSON.stringify({ archive: plan.archive.length, counts: plan.counts, kept: plan.kept }));
 } else {
   throw new Error(`PHASE が不明です: ${phase}`);
 }
