@@ -119,6 +119,7 @@ import { evaluateOwnMatch, matchOwnEngineersToProjects, coversCoreTech, sharesTe
 import { requiresKantoResidence, requiresMetroResidence } from '../residence.js';
 import { requiredGenderOf } from '../gender.js';
 import { extListedOf, screenExtPair, type ExtScreenInput } from '../external/screen.js';
+import { FIND_HEADER, FIND_RESULT_HEADER, mismatchOf, nextSeen, parseFindRequests, personKeyOf, pickCandidates, resultRowsOf, scoreOf, splitSkills } from '../find/find.js';
 import { acceptsInexperienced } from '../inexperienced.js';
 import { judgeProperPairs, verifyJudgment, pitchWithVerifiedYears, isFragmentRequirement, norm as judgeNorm, evidenceMentionsTech, isTruncatedRequirement, isGenericRequirement, __setProperJudgeForTest, __setCachedProjectIdsForTest, judgeUserPrompt, judgeSystemFor, INEXPERIENCED_PARAGRAPH, type RawProperJudgment } from '../proper/judge.js';
 import { buildProperCandidates, failGateTripped, selectPairsForJudge, dedupeProjects, applyJudgment, clearsBar, sameOpening, judgmentFit, weakOnRequired } from '../proper/index.js';
@@ -6557,6 +6558,7 @@ async function main(): Promise<void> {
     fillAgentChecks();
     externalTidyChecks();
     externalScreenChecks();
+    findPeopleChecks();
     stationCommuteChecks();
     await claudeCodeChecks();
   } finally {
@@ -7799,6 +7801,56 @@ function externalScreenChecks(): void {
       else process.env[k] = saved[k];
     }
   }
+}
+
+function findPeopleChecks(): void {
+  section('人を探す: 案件の条件に合う要員を選ぶ（src/ses/find/find.ts）');
+  const line = (o: Record<string, string>): string[] => FIND_HEADER.map((h) => o[h] ?? '');
+  const base = { 状況: '募集中', 案件名: '架空の保守', '必要なスキル': 'Linux、シェル', '単価の上限(万)': '70' };
+  const parsed = parseFindRequests([FIND_HEADER, line({ ...base, 受付No: '4' }), line({ ...base, 状況: '終了' }), line({ 状況: '募集中', 案件名: '架空' }), line({ ...base, '単価の上限(万)': '７０万円', '単価の下限(万)': '50' }), line({})]);
+  check('人を探す: 募集中だけを読み、受付No は最大の続き、全角の単価も読む',
+    parsed.requests.map((q) => `${q.row}:${q.no}`).join() === '2:4,5:5' && parsed.requests[1].rateMax === 70 && parsed.requests[1].rateMin === 50);
+  check('人を探す: 必須の欄が空の行は探さずお知らせだけ', parsed.notices.length === 1 && parsed.notices[0].row === 4 && parsed.notices[0].text.includes('必要なスキルと単価の上限'));
+  check('人を探す: スキルの区切り（読点・改行・中黒）。「CI/CD」は分けない', splitSkills('Linux、シェル\nCI/CD・Zabbix').join('|') === 'Linux|シェル|CI/CD|Zabbix');
+
+  const at = (h: number): Date => new Date(Date.parse('2026-10-01T00:00:00+09:00') + h * 3_600_000);
+  const eng = (o: Partial<Engineer>): Engineer => ({
+    id: 'eng_x', displayName: 'A.B.', age: 40, skills: ['Linux', 'シェル'], experienceYears: 10, desiredRate: 60, residence: '', prefecture: null, nearestStation: '新宿駅', availableDate: '即日', availableFrom: null,
+    utilization: '', remoteWish: 'unknown', agentCompany: '架空商事', agentContact: '架空太郎', agentEmail: 'a@one.example', sourceMailId: 'sesmail_1', receivedAt: at(0), status: 'available', ...o,
+  } as Engineer);
+  const q = { ...parsed.requests[0], ageMax: 50, location: '東京駅', attend: '常駐' };
+  const why = (o: Partial<Engineer>, text = '') => mismatchOf(q, eng(o), text, 90);
+  check('人を探す: 単価・年齢・通勤・在宅必須で外し、不明は通す',
+    why({}) === null && why({ desiredRate: 71 }) === 'rate' && why({ age: 51 }) === 'age' && why({ desiredRate: null, age: null }) === null && why({ nearestStation: '高崎駅' }) === 'commute' && why({}, 'フルリモート必須') === 'remote');
+  check('人を探す: フルリモート・勤務地なしなら場所で外さない', mismatchOf({ ...q, attend: 'フルリモート' }, eng({ nearestStation: '高崎駅' }), '', 90) === null && mismatchOf({ ...q, location: '' }, eng({ nearestStation: '高崎駅' }), '', 90) === null);
+  check('人を探す: 必要なスキルの半分未満しか当たらない人は外す。Java は JavaScript に当たらない',
+    scoreOf(q, eng({ skills: ['Linux'] }), '') !== null && scoreOf({ ...q, must: ['Linux', 'シェル', 'Zabbix'] }, eng({ skills: ['Linux'] }), '') === null && scoreOf({ ...q, must: ['Java'] }, eng({ skills: [] }), 'JavaScript の経験') === null);
+  check('人を探す: 単価が分からない人は同じ条件の人より後ろ', (scoreOf(q, eng({ desiredRate: null }), '') ?? 0) < (scoreOf(q, eng({}), '') ?? 0));
+  check('人を探す: 同じ人のキーはイニシャルの逆順・駅の書き方が違っても同じ、年齢が違えば別', personKeyOf(eng({})) === personKeyOf(eng({ displayName: 'Ｂ．Ａ', nearestStation: 'JR山手線新宿駅' })) && personKeyOf(eng({})) !== personKeyOf(eng({ age: 41 })));
+
+  const text = (): string => '';
+  const list = [eng({}), eng({ id: 'eng_y', receivedAt: at(5), agentEmail: 'b@two.example', agentCompany: '架空物産', desiredRate: 65 }), eng({ id: 'eng_z', displayName: 'C.D.', experienceYears: 2 }), eng({ id: 'eng_w', displayName: 'E.F.', desiredRate: 90 })];
+  const p1 = pickCandidates(q, list, text, new Set(), undefined, { limit: 10, maxCommuteMin: 90 });
+  check('人を探す: 同じ人は新しいメールの1人にまとめ、ほかの紹介元を残す', p1.first && p1.candidates.length === 2 && p1.candidates[0].engineer.id === 'eng_y' && p1.candidates[0].others[0]?.agentEmail === 'a@one.example' && p1.excluded.rate === 1);
+  const anon = pickCandidates(q, [eng({}), eng({ id: 'eng_u', displayName: '（イニシャル不明）', receivedAt: at(9), agentEmail: 'c@three.example' }), eng({ id: 'eng_v', displayName: '（イニシャル不明）', experienceYears: 3 })], text, new Set(), undefined, { limit: 10, maxCommuteMin: 90 });
+  check('人を探す: イニシャルの読めない人は、年齢・場所・経験年数が同じ人の紹介元にまとめる。経験年数が違えば別の人', anon.candidates.map((c) => c.engineer.id).sort().join() === 'eng_v,eng_x' && anon.candidates.find((c) => c.engineer.id === 'eng_x')?.others.length === 1);
+  check('人を探す: 件名・先頭のスキルに必要なスキルがある人を前にする', (scoreOf(q, eng({}), '') ?? 0) > (scoreOf(q, eng({ skills: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'Linux', 'シェル'] }), '') ?? 0));
+  const seen = nextSeen(q, undefined, p1, 10);
+  const q2 = { ...q, lastAt: '2026/10/01 6:00' };
+  const later = [...list, eng({ id: 'eng_n', displayName: 'G.H.', receivedAt: at(7) }), eng({ id: 'eng_o', displayName: 'I.J.', receivedAt: at(1) })];
+  const p2 = pickCandidates(q2, later, text, new Set(), seen, { limit: 10, maxCommuteMin: 90 });
+  check('人を探す: 2回目からは、前の回の後に届いた、まだ読んでいない人だけ', !p2.first && p2.candidates.map((c) => c.engineer.id).join() === 'eng_n');
+  check('人を探す: 条件を書き換えたら初めから探す。結果にある人は戻さない', pickCandidates({ ...q2, rateMax: 95 }, later, text, new Set([p1.candidates[0].id]), seen, { limit: 10, maxCommuteMin: 90 }).candidates.length === 4);
+  const capped = pickCandidates(q, list, text, new Set(), undefined, { limit: 1, maxCommuteMin: 90 });
+  check('人を探す: 上限まで埋まった回は、その最下位の点より良い人だけを次から読む', capped.candidates.length === 1 && nextSeen(q, undefined, capped, 1).floor === capped.candidates[0].score && seen.floor === 0);
+
+  const rows = resultRowsOf(q, p1.candidates, [{ id: p1.candidates[0].id, grade: '△', phone: 'TEL：０９０-0000-0000' }, { id: p1.candidates[1].id, grade: '◎', reason: '架空の理由' }, { id: 'unknown', grade: '◎' }], () => 'T', at(8));
+  const col = (r: Array<string | number>, h: string) => r[FIND_RESULT_HEADER.indexOf(h)];
+  check('人を探す: 結果の行は見出しと同じ列数、おすすめ度の順、対応状況は未着手、電話は番号だけ',
+    rows.length === 2 && rows.every((r) => r.length === FIND_RESULT_HEADER.length && col(r, '対応状況') === '未着手' && col(r, '担当営業') === '') && col(rows[0], 'おすすめ度') === '◎' && col(rows[1], '営業元の電話') === '090-0000-0000');
+  check('人を探す: 勤務地と最寄駅が分かれば通勤の目安を確認することに足し、フルリモートなら足さない',
+    /^通勤の目安: 片道約\d+分$/.test(String(col(rows[0], '確認すること'))) && resultRowsOf({ ...q, attend: 'フルリモート' }, p1.candidates, [{ id: p1.candidates[0].id, grade: '◎' }], () => 'T', at(8)).every((r) => col(r, '確認すること') === ''));
+  check('人を探す: × と判定の無い人は載せない', resultRowsOf(q, p1.candidates, [{ id: p1.candidates[0].id, grade: '×' }], () => 'T', at(8)).length === 0);
 }
 
 function externalTidyChecks(): void {

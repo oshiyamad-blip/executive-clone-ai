@@ -922,6 +922,17 @@ export function properHurdleRules(): boolean {
   return !(v === 'false' || v === '0');
 }
 
+// 「人を探す」（src/ses/find/find.ts）: 1案件で AI が読む人数の上限・1回の合計の上限・さかのぼる日数
+export function findPerRequest(): number {
+  return envNum('FIND_PER_REQUEST', 10, { min: 1, max: 30, int: true });
+}
+export function findPerRun(): number {
+  return envNum('FIND_PER_RUN', 50, { min: 0, int: true });
+}
+export function findLookbackDays(): number {
+  return envNum('FIND_LOOKBACK_DAYS', 14, { min: 1, int: true });
+}
+
 // 外部マッチの書き込み前の絞り込み（src/ses/external/screen.ts）
 // 両方の単価が分かる組で、差がこの額（万円/月）以上なら載せない。0 で無効
 export function extMaxRateGapMan(): number {
