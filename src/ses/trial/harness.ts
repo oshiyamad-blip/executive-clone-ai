@@ -44,6 +44,7 @@ import { normalizeExtJudgment } from '../external/judgmentShape.js';
 import { externalHardMismatch } from '../external/hardRules.js';
 import { EXT_HEADER, EXT_LAST_COLUMN, EXT_TAB, extHeaderRow, extPriorityOf, extRowOf, nextExtRow } from '../external/sheet.js';
 import { EXT_ARCHIVE_HEADER, EXT_ARCHIVE_TAB, archiveRowValues, nextExtNo, planExtTidy } from '../external/tidy.js';
+import { EXT_SCREEN_RULES, extListedOf, screenExtPair, type ExtScreenRule } from '../external/screen.js';
 import type { Engineer, Project, ProperEngineer, SesRawMail } from '../../types/index.js';
 
 const dir = process.env.RUN_DIR as string;
@@ -752,7 +753,12 @@ if (phase === 'prompts') {
   let dropped = 0;
   let hardDropped = 0;
   let highRateDropped = 0;
-  let nextNo = nextExtNo(next.no, has('ext_archive.json') ? read<{ values?: string[][] }>('ext_archive.json').values ?? [] : []);
+  const archive = has('ext_archive.json') ? read<{ values?: string[][] }>('ext_archive.json').values ?? [] : [];
+  let nextNo = nextExtNo(next.no, archive);
+  const listed = [...extListedOf(values), ...extListedOf(archive)];
+  const screened = Object.fromEntries(EXT_SCREEN_RULES.map((r) => [r, 0])) as Record<ExtScreenRule, number>;
+  const screenedRows: Array<{ id: string; engineer: string; title: string; rule: ExtScreenRule }> = [];
+  let rateUnknown = 0;
   let nextRow = next.row;
   const counts = { A: 0, B: 0 };
   for (const [key, m] of Object.entries(meta)) {
@@ -789,6 +795,14 @@ if (phase === 'prompts') {
         dropped += 1;
         continue;
       }
+      const rule = screenExtPair({ engineer, mailText: bodyOf.get(engineer.id) ?? '', project, checks: j.checks, listed });
+      if (rule) {
+        screened[rule] += 1;
+        screenedRows.push({ id, engineer: engineer.displayName, title: project.title, rule });
+        continue;
+      }
+      listed.push({ initials: engineer.displayName, title: project.title });
+      if (typeof projectRate !== 'number' || typeof engineer.desiredRate !== 'number') rateUnknown += 1;
       const row = extRowOf({ no: nextNo, priority, engineer, project, judgment: j, addedAt: now });
       writes.push({ range: `'${EXT_TAB}'!A${nextRow}:${EXT_LAST_COLUMN}${nextRow}`, values: [row] });
       notify.push({ no: nextNo, priority, engineer: engineer.displayName, project: project.title, rate: engineer.desiredRate, projectRate: project.rateMax ?? project.rateMin });
@@ -800,7 +814,8 @@ if (phase === 'prompts') {
   }
   writeFileSync(join(dir, 'ext_writes.json'), JSON.stringify(writes));
   writeFileSync(join(dir, 'ext_notify.json'), JSON.stringify(notify, null, 1));
-  console.log(JSON.stringify({ judged, normalized, appended: writes.length, A: counts.A, B: counts.B, dropped, hardDropped, highRateDropped }));
+  writeFileSync(join(dir, 'ext_screened.json'), JSON.stringify(screenedRows, null, 1));
+  console.log(JSON.stringify({ judged, normalized, appended: writes.length, A: counts.A, B: counts.B, rateUnknown, dropped, hardDropped, highRateDropped, screened }));
 } else if (phase === 'ext_tidy') {
   const values = read<{ values?: string[][] }>('ext_sheet.json').values ?? [];
   const archive = has('ext_archive.json') ? read<{ values?: string[][] }>('ext_archive.json').values ?? [] : [];

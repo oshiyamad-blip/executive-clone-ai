@@ -118,6 +118,7 @@ import { mergeDraftColumns, isDraftStateActionable, DRAFT_STATE, type DraftColum
 import { evaluateOwnMatch, matchOwnEngineersToProjects, coversCoreTech, sharesTech, auditPairsForJudge, ownPairsForJudge, inexperiencedSkippedCount, metroResidenceSkippedCount, startWaitSkippedCount } from '../ownMatch.js';
 import { requiresKantoResidence, requiresMetroResidence } from '../residence.js';
 import { requiredGenderOf } from '../gender.js';
+import { extListedOf, screenExtPair, type ExtScreenInput } from '../external/screen.js';
 import { acceptsInexperienced } from '../inexperienced.js';
 import { judgeProperPairs, verifyJudgment, pitchWithVerifiedYears, isFragmentRequirement, norm as judgeNorm, evidenceMentionsTech, isTruncatedRequirement, isGenericRequirement, __setProperJudgeForTest, __setCachedProjectIdsForTest, judgeUserPrompt, judgeSystemFor, INEXPERIENCED_PARAGRAPH, type RawProperJudgment } from '../proper/judge.js';
 import { buildProperCandidates, failGateTripped, selectPairsForJudge, dedupeProjects, applyJudgment, clearsBar, sameOpening, judgmentFit, weakOnRequired } from '../proper/index.js';
@@ -6588,6 +6589,7 @@ async function main(): Promise<void> {
     externalMatchChecks();
     fillAgentChecks();
     externalTidyChecks();
+    externalScreenChecks();
     stationCommuteChecks();
     await claudeCodeChecks();
   } finally {
@@ -7791,6 +7793,45 @@ function externalMatchChecks(): void {
   check('次の行は表の下・No は最大+1・既存 ID を返す', nx.row === 3 && nx.no === 6 && nx.ids.has('ext_a_b'));
   const empty = nextExtRow([]);
   check('タブが空なら2行目・No は 1 から', empty.row === 2 && empty.no === 1);
+}
+
+function externalScreenChecks(): void {
+  section('外部マッチ: 書き込み前の絞り込み（screenExtPair）');
+  type Over = { e?: Partial<ExtScreenInput['engineer']>; p?: Partial<ExtScreenInput['project']>; mailText?: string; checks?: Array<[string, string]>; listed?: ExtScreenInput['listed'] };
+  const run = (o: Over = {}) => screenExtPair({
+    engineer: { displayName: 'A.B.', desiredRate: 60, nearestStation: '', residence: '', ...o.e },
+    mailText: o.mailText ?? '',
+    project: { title: '架空の在庫管理システム開発', businessFlow: '', requiredSkills: ['Java'], location: '東京都', remote: 'partial', rateMax: 65, rateMin: null, detail: '架空の作業内容', ...o.p },
+    checks: (o.checks ?? [['必須', 'met']]).map(([kind, status]) => ({ requirement: 'x', kind, status, evidence: '' })) as unknown as ExtScreenInput['checks'],
+    listed: o.listed ?? [],
+  });
+  check('絞り込み: 何も当たらない組は通す', run() === null, String(run()));
+  check('絞り込み: 単価差は14万まで通し、15万以上は外す（安い側も）', run({ p: { rateMax: 74 } }) === null && run({ p: { rateMax: 75 } }) === 'rateGap' && run({ p: { rateMax: 45 } }) === 'rateGap');
+  check('絞り込み: 単価のどちらかが不明なら単価差で外さない', run({ p: { rateMax: null } }) === null && run({ e: { desiredRate: null }, p: { rateMax: 90 } }) === null);
+  check('絞り込み: 案件名が講師なら外す', run({ p: { title: '架空の研修 アシスタント講師' } }) === 'lecturer');
+  check('絞り込み: 必須の△は1つまで。尚可の△は数えない', run({ checks: [['必須', 'met'], ['必須', 'close'], ['尚可', 'close'], ['尚可', 'close']] }) === null && run({ checks: [['必須', 'close'], ['必須', 'close']] }) === 'weakRequired');
+  check('絞り込み: 本文も勤務地も無い組だけ外す（一覧ページの行だけは本文なし）',
+    run({ p: { detail: '', location: '' } }) === 'noBody' && run({ p: { detail: '一覧のページ: https://list.example/a\n', location: '' } }) === 'noBody' && run({ p: { detail: '' } }) === null && run({ p: { location: '' } }) === null);
+  const women = { p: { businessFlow: '必須：女性の方（性別指定）' } };
+  check('絞り込み: 性別の指定と違えば外し、不明・両方の語があれば通す',
+    run({ ...women, mailText: '30歳 男性' }) === 'gender' && run({ ...women, mailText: '30歳 女性' }) === null && run(women) === null && run({ ...women, mailText: '男性1名、女性1名' }) === null);
+  check('requiredGenderOf: 「必須：女性の方」「女性指定」は女性、「女性の方も歓迎」「女性指定なし」は null',
+    requiredGenderOf('必須：女性の方') === '女性' && requiredGenderOf('女性指定') === '女性' && requiredGenderOf('女性の方も歓迎') === null && requiredGenderOf('必須：女性の方も可') === null && requiredGenderOf('女性指定なし') === null);
+  const far = { e: { nearestStation: '高崎駅' }, p: { location: '東京駅', remote: 'none' as const } };
+  check('絞り込み: 通勤の見込みが90分を超えれば外す。近い・フルリモートは通す', run(far) === 'commute' && run({ e: { nearestStation: '新宿駅' }, p: far.p }) === null && run({ e: far.e, p: { location: '東京駅', remote: 'full' } }) === null);
+  const listed = extListedOf([['No', '要員', '案件名'], ['1', 'B.A', '【急募】架空の在庫管理システム開発（増員）']]);
+  check('絞り込み: 同じ案件名で、イニシャルが同じか逆順の行があれば重複。案件名か人が違えば通す',
+    run({ listed }) === 'duplicate' && run({ e: { displayName: 'Ｂ．Ａ' }, listed }) === 'duplicate' && run({ e: { displayName: 'A.C.' }, listed }) === null && run({ p: { title: '架空の給与計算システム保守' }, listed }) === null && run({ e: { displayName: '' }, listed: [{ initials: '', title: '架空の在庫管理システム開発' }] }) === null);
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { EXT_MAX_RATE_GAP_MAN: '0', EXT_DROP_LECTURER: 'false', EXT_MAX_CLOSE_REQUIRED: '2', EXT_MAX_COMMUTE_MIN: '0' });
+    check('絞り込み: 設定で単価差・講師・△・通勤を緩められる', run({ p: { rateMax: 120 } }) === null && run({ p: { title: '架空の講師' } }) === null && run({ checks: [['必須', 'close'], ['必須', 'close']] }) === null && run(far) === null);
+  } finally {
+    for (const k of ['EXT_MAX_RATE_GAP_MAN', 'EXT_DROP_LECTURER', 'EXT_MAX_CLOSE_REQUIRED', 'EXT_MAX_COMMUTE_MIN']) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
 }
 
 function externalTidyChecks(): void {
