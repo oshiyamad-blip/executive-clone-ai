@@ -584,6 +584,43 @@ const engineer = (skills: string[], over: Partial<Engineer> = {}): Engineer => (
   ...over,
 });
 
+function memoChecks(): void {
+  section('スキル・アドレスの解釈の使い回し（結果は毎回同じで、書き換えに影響されない）');
+  const required = ['Java', 'テスト'];
+  const have = ['Spring Boot'];
+  const first = skillMatch(required, have)!;
+  const snapshot = show(first);
+  check('同じ配列で2回呼んでも同じ結果', show(skillMatch(required, have)) === snapshot, snapshot);
+  first.breakdown.missing.push('x');
+  first.breakdown.implied.length = 0;
+  first.breakdown.via.Java = 'x';
+  check('返した内訳を書き換えても次の結果は変わらない', show(skillMatch(required, have)) === snapshot);
+  required.push('Oracle');
+  check('必須の配列に足すと結果に反映する', same(skillMatch(required, have)!.breakdown.missing, ['Oracle']));
+  have[0] = 'Oracle';
+  const replaced = skillMatch(required, have)!;
+  check('要員の配列を置き換えると結果に反映する', same(replaced.breakdown.exact, ['Oracle']) && same(replaced.breakdown.missing, ['Java']) && same(replaced.breakdown.implied, ['テスト']), show(replaced));
+  const soft = assessSkills({ title: 'x', requiredSkills: ['Java'], preferredSkills: ['Java', 'テスト'] }, ['Java']);
+  check('要員側に記載の無い工程は尚可の一致数に数えない（1/2）', soft.preferred.matched === 1 && soft.preferred.total === 2, show(soft.preferred));
+
+  const equivHave = ['Laravel'];
+  const equivRequired = ['CakePHP'];
+  setSkillEquivalencesForTest([]);
+  const before = skillMatch(equivRequired, equivHave)!.rate;
+  setSkillEquivalencesForTest([{ a: 'CakePHP', b: 'Laravel', addedBy: 't', at: '' }]);
+  const added = skillMatch(equivRequired, equivHave)!.rate;
+  setSkillEquivalencesForTest([]);
+  const removed = skillMatch(equivRequired, equivHave)!.rate;
+  check('同義辞書を差し替えると同じ配列でも結果が変わる', before === 0 && added === 1 && removed === 0, show([before, added, removed]));
+
+  check('skillCategory は2回目も同じ（辞書に無い語は null）', [0, 1].every(() => skillCategory('詳細設計') === 'phase' && skillCategory('Redux') === null));
+  const header = '"山田 <x@other.example>" <A@Example.jp>';
+  check('addressOf は2回目も同じ', addressOf(header) === 'a@example.jp' && addressOf(header) === 'a@example.jp');
+  const list = parseAddressList(header);
+  list[0].address = 'x';
+  check('parseAddressList の戻りを書き換えても addressOf は変わらない', addressOf(header) === 'a@example.jp');
+}
+
 function assessmentChecks(): void {
   section('一致率の内訳（exact / implied / equiv / missing）と尚可の一致数');
   const m = skillMatch(['Java', 'Spring Boot', 'Oracle'], normalizeSkills(['Spring Boot', 'MyBatis']));
@@ -6448,6 +6485,7 @@ async function main(): Promise<void> {
     impliesChecks();
     coverageChecks();
     assessmentChecks();
+    memoChecks();
     unknownTokenChecks();
     dateChecks();
     sanityChecks();

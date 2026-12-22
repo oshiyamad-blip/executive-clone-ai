@@ -941,8 +941,18 @@ export function isKnownSkill(token: string): boolean {
   return CANONICAL.has(token.toLowerCase());
 }
 
+// 辞書は読み込み時に固まるため、控えは捨てなくてよい
+const categoryCache = new Map<string, SkillCategory | null>();
+const CATEGORY_CACHE_MAX = 50_000;
+
 export function skillCategory(token: string): SkillCategory | null {
-  return CANONICAL.get(token.toLowerCase())?.category ?? (phaseRangeOf(token) ? 'phase' : null);
+  let category = categoryCache.get(token);
+  if (category === undefined) {
+    category = CANONICAL.get(token.toLowerCase())?.category ?? (phaseRangeOf(token) ? 'phase' : null);
+    if (categoryCache.size >= CATEGORY_CACHE_MAX) categoryCache.clear();
+    categoryCache.set(token, category);
+  }
+  return category;
 }
 
 export function canonicalSkillNames(): string[] {
