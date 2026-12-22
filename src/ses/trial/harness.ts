@@ -807,7 +807,7 @@ if (phase === 'prompts') {
         screenedRows.push({ id, engineer: engineer.displayName, title: project.title, rule });
         continue;
       }
-      listed.push({ initials: engineer.displayName, title: project.title });
+      listed.push({ initials: engineer.displayName, title: project.title, company: engineer.agentCompany, rate: engineer.desiredRate });
       if (typeof projectRate !== 'number' || typeof engineer.desiredRate !== 'number') rateUnknown += 1;
       const row = extRowOf({ no: nextNo, priority, engineer, project, judgment: j, addedAt: now });
       writes.push({ range: `'${EXT_TAB}'!A${nextRow}:${EXT_LAST_COLUMN}${nextRow}`, values: [row] });

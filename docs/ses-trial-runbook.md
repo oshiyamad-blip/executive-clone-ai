@@ -328,7 +328,7 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 4. `PHASE=ext_final`: 入力は `ext_sheet.json`（`{"values": [[見出し…], …行]}`＝「外部マッチ」タブの今の値。タブが無い・空なら見出しだけとして扱う）。出力は `ext_writes.json`（`[{range, values}]`）と `ext_notify.json`。要約は judged・appended・A・B・dropped・hardDropped・highRateDropped。必須に○（経験あり）が1つも無い組（すべて△・年数不足）は載せない。`ext_final` は判定ファイルの欄の型（都道府県に配列・気になる点に文字列など）を集計の前に直し、直した件数を `normalized` に出す。
    - 案件単価（上限、無ければ下限）が要員の希望より `PROPER_HIGH_RATE_GAP_MAN`（既定15万円、0で無効）以上高いのに、必須に△（近い経験）か年数不足がある組は、自社要員の営業リストと同じ基準で載せない（`highRateDropped`）
    - 行を作る前に `src/ses/external/screen.ts` の絞り込みを上から順に当て、当たった組は載せない。数は要約の `screened`、組の一覧は `ext_screened.json`。単価不明のまま載せた数は `rateUnknown`
-     - `rateGap` 両方の単価が分かる組で差が15万円以上／`lecturer` 案件名に「講師」／`gender` 案件の性別の指定と要員メールの性別が違う／`weakRequired` 必須の△が2つ以上／`noBody` 本文も勤務地も無い／`commute` 片道の見込みが90分超／`duplicate` 今の行・控え・同じ回に同じ人（イニシャルの逆順も）×同じ案件名がある
+     - `rateGap` 両方の単価が分かる組で差が15万円以上／`lecturer` 案件名に「講師」／`gender` 案件の性別の指定と要員メールの性別が違う／`weakRequired` 必須の△が2つ以上／`noBody` 本文も勤務地も無い／`commute` 片道の見込みが90分超／`duplicate` 今の行・控え・同じ回に同じ人（イニシャルの逆順も）×同じ案件名がある（イニシャル不明同士は、要員の所属の会社と希望単価も分かって同じときだけ）
      - 本体が目で見て外すのは、残った行の「必須の経験なし」と「在宅希望との食い違い」だけ
    - 優先度は「A 提案推奨」（提案推奨で必須が全部○）と「B 条件交渉」（条件付き、または必須に△・年数不足）。必須に×がある組・見送りは載せない
    - 既存の行の人の入力列には触れない（追記だけ）。No はこのタブで 1 から

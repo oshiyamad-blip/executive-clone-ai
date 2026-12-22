@@ -12,10 +12,12 @@ export type ExtScreenRule = (typeof EXT_SCREEN_RULES)[number];
 export interface ExtListed {
   initials: string;
   title: string;
+  company: string;
+  rate: number | null;
 }
 
 export interface ExtScreenInput {
-  engineer: Pick<Engineer, 'displayName' | 'desiredRate' | 'nearestStation' | 'residence'>;
+  engineer: Pick<Engineer, 'displayName' | 'agentCompany' | 'desiredRate' | 'nearestStation' | 'residence'>;
   mailText: string;
   project: Pick<Project, 'title' | 'businessFlow' | 'requiredSkills' | 'location' | 'remote' | 'rateMax' | 'rateMin' | 'detail'>;
   checks: ProperJudgment['checks'];
@@ -36,15 +38,21 @@ function sameTitle(a: string, b: string): boolean {
   return a.includes(b.slice(0, TITLE_HEAD)) || b.includes(a.slice(0, TITLE_HEAD));
 }
 
-// 送り主が違っても、イニシャル（姓名の順が逆の書き方を含む）と案件名が同じなら同じ組とみなす
-export function isListedPair(initials: string, title: string, listed: ExtListed[]): boolean {
-  const own = extInitials(initials);
-  if (own.length < 2) return false;
+const companyKey = (name: string): string => name.normalize('NFKC').replace(/\s/g, '');
+
+// 送り主が違っても、イニシャル（姓名の順が逆の書き方を含む）と案件名が同じなら同じ組とみなす。
+// イニシャルが取れない同士は別人を混ぜないよう、所属の会社と希望単価もそろうときに限る
+export function isListedPair(pair: ExtListed, listed: ExtListed[]): boolean {
+  const own = extInitials(pair.initials);
   const reversed = [...own].reverse().join('');
-  const key = extTitleKey(title);
+  const company = companyKey(pair.company);
+  const key = extTitleKey(pair.title);
   return listed.some((x) => {
     const other = extInitials(x.initials);
-    return (other === own || other === reversed) && sameTitle(key, extTitleKey(x.title));
+    const samePerson = own
+      ? own.length >= 2 && (other === own || other === reversed)
+      : !other && company !== '' && companyKey(x.company) === company && pair.rate !== null && x.rate === pair.rate;
+    return samePerson && sameTitle(key, extTitleKey(x.title));
   });
 }
 
@@ -54,7 +62,13 @@ export function extListedOf(values: string[][]): ExtListed[] {
   const person = head.indexOf('要員');
   const title = head.indexOf('案件名');
   if (person < 0 || title < 0) return [];
-  return values.slice(1).map((r) => ({ initials: String(r[person] ?? ''), title: String(r[title] ?? '') }));
+  const company = head.indexOf('要員の所属');
+  const rate = head.indexOf('希望単価(万)');
+  return values.slice(1).map((r) => {
+    const cell = String(r[rate] ?? '').normalize('NFKC').trim();
+    const n = Number(cell);
+    return { initials: String(r[person] ?? ''), title: String(r[title] ?? ''), company: String(r[company] ?? ''), rate: cell && Number.isFinite(n) ? n : null };
+  });
 }
 
 // 1通に複数の要員がいるメールでは誰の性別か分からないため、片方の語だけがあるときに限る
@@ -84,5 +98,5 @@ export function screenExtPair(x: ExtScreenInput): ExtScreenRule | null {
   const maxCommute = extMaxCommuteMin();
   const commute = maxCommute > 0 ? commuteDistanceOf(p, [e.nearestStation, e.residence]) : null;
   if (commute && Math.round(commute.minutes) > maxCommute) return 'commute';
-  return isListedPair(e.displayName, p.title, x.listed) ? 'duplicate' : null;
+  return isListedPair({ initials: e.displayName, title: p.title, company: e.agentCompany, rate: e.desiredRate }, x.listed) ? 'duplicate' : null;
 }
