@@ -15,6 +15,8 @@
 //   PHASE=ext_prep  外部マッチ（試行）: 提携先の要員メール × 他社の案件 → 判定に回す少数の組（ext/pairs.json・system_<キー>.txt・meta.json）
 //   PHASE=ext_final 外部マッチ: ext/judged_<キー>.json → 「外部マッチ」タブへの追記（ext_writes.json・ext_notify.json）
 //   PHASE=ext_tidy  外部マッチの片付け: 「外部マッチ」タブの今の値 → 控えのタブへ移す行と消す行番号（ext_tidy.json）
+//   PHASE=find_prep  「人を探す」: タブの案件（find_sheet.json）× 抽出済みの要員 → AI が読む候補（find/req_<受付No>.json）
+//   PHASE=find_final 「人を探す」: find/judged_<受付No>.json → 結果タブの行と、案件の行の機械の列（find_writes.json）
 //   PHASE=labels_verify  labels_backup*.tsv と backup_readback/*.txt（Drive から読み戻したもの）を突き合わせる
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -37,7 +39,7 @@ import { planSalesUpdate, maxNoOf, salesPriorityOf, salesRowOf, staffListValues,
 import { bodyHeadShortPct, quoteMissingPct, type GapJudgment } from './bodyHeadGap.js';
 import { buildEngineer, type RawEngineer } from '../extract.js';
 import { dedupeEngineers } from '../store.js';
-import { extDailyCap, extEngineerLookbackDays, extKeepHours, extPerRun } from '../config.js';
+import { extDailyCap, extEngineerLookbackDays, extKeepHours, extMaxCommuteMin, extPerRun, findLookbackDays, findPerRequest, findPerRun } from '../config.js';
 import { extOwnEngineer, extKeyOf } from '../external/profile.js';
 import { selectExternalPairs, extPairId, extTitleKey, extPersonKey } from '../external/select.js';
 import { normalizeExtJudgment } from '../external/judgmentShape.js';
@@ -45,6 +47,10 @@ import { externalHardMismatch } from '../external/hardRules.js';
 import { EXT_HEADER, EXT_LAST_COLUMN, EXT_TAB, extHeaderRow, extPriorityOf, extRowOf, nextExtRow } from '../external/sheet.js';
 import { EXT_ARCHIVE_HEADER, EXT_ARCHIVE_TAB, archiveRowValues, nextExtNo, planExtTidy } from '../external/tidy.js';
 import { EXT_SCREEN_RULES, extListedOf, screenExtPair, type ExtScreenRule } from '../external/screen.js';
+import {
+  FIND_HEADER, FIND_RESULT_HEADER, FIND_RESULT_TAB, FIND_TAB, nextSeen, parseFindRequests, pickCandidates, resultRowsOf,
+  type FindCandidate, type FindJudgment, type FindRequest, type FindSeen,
+} from '../find/find.js';
 import type { Engineer, Project, ProperEngineer, SesRawMail } from '../../types/index.js';
 
 const dir = process.env.RUN_DIR as string;
@@ -328,12 +334,12 @@ async function judgedCandidates() {
 }
 
 // ===== 外部マッチ（試行）: 提携先の要員メールの抽出（extraction.engineers）から要員を作る =====
-function externalEngineers(): { engineers: Engineer[]; bodyOf: Map<string, string>; mailOf: Map<string, { subject: string }> } {
+function externalEngineers(lookbackDays = extEngineerLookbackDays(), dedupe = true): { engineers: Engineer[]; bodyOf: Map<string, string>; mailOf: Map<string, { subject: string }> } {
   const seen = new Set<string>();
   const built: Engineer[] = [];
   const bodyOf = new Map<string, string>();
   const mailOf = new Map<string, { subject: string }>();
-  const extRows = carriedRows(extEngineerLookbackDays()).rows;
+  const extRows = carriedRows(lookbackDays).rows;
   const agentIndex = agentIndexOf(extRows);
   for (const r of extRows) {
     if (seen.has(r.messageId) || !r.extraction || r.extraction.injectionSuspected) continue;
@@ -357,7 +363,7 @@ function externalEngineers(): { engineers: Engineer[]; bodyOf: Map<string, strin
       }
     });
   }
-  return { engineers: dedupeEngineers(built), bodyOf, mailOf };
+  return { engineers: dedupe ? dedupeEngineers(built) : built, bodyOf, mailOf };
 }
 
 // ===== 段 =====
@@ -837,6 +843,79 @@ if (phase === 'prompts') {
     kept: plan.kept,
   }));
   console.log(JSON.stringify({ archive: plan.archive.length, counts: plan.counts, kept: plan.kept }));
+} else if (phase === 'find_prep') {
+  const valuesOf = (name: string, header: string[], tab: string): string[][] => {
+    const v = has(name) ? read<{ values?: string[][] }>(name).values ?? [] : [];
+    if (v.length > 0 && header.some((h, i) => v[0][i] !== h)) throw new Error(`「${tab}」タブの見出しが今の列の並びと違います`);
+    return v;
+  };
+  const results = valuesOf('find_results.json', FIND_RESULT_HEADER, FIND_RESULT_TAB);
+  const { requests, notices } = parseFindRequests(valuesOf('find_sheet.json', FIND_HEADER, FIND_TAB));
+  const seen = has('find_state.json') ? read<Record<string, FindSeen>>('find_state.json') : {};
+  const listed = new Set(results.slice(1).map((r) => String(r[FIND_RESULT_HEADER.indexOf('ID')] ?? '')).filter(Boolean));
+  const findDir = join(dir, 'find');
+  mkdirSync(findDir, { recursive: true });
+  const { engineers: engs, bodyOf } = requests.length > 0 ? externalEngineers(findLookbackDays(), false) : { engineers: [] as Engineer[], bodyOf: new Map<string, string>() };
+  const perMail = new Map<string, number>();
+  for (const e of engs) perMail.set(e.sourceMailId, (perMail.get(e.sourceMailId) ?? 0) + 1);
+  // 1通に複数の要員がいるメールの本文は、だれのことか分からないので照合に使わない
+  const textOf = (e: Engineer): string => [e.skills.join(' '), ...(perMail.get(e.sourceMailId) === 1 ? [e.replyTarget?.subject ?? '', bodyOf.get(e.id) ?? ''] : [])].join('\n');
+  let left = findPerRun();
+  const toJudge: number[] = [];
+  const summary: Array<Record<string, unknown>> = [];
+  const plan: Array<{ request: FindRequest; candidates: FindCandidate[] }> = [];
+  for (const q of requests) {
+    const limit = Math.min(findPerRequest(), left);
+    const pick = pickCandidates(q, engs, textOf, listed, seen[q.no], { limit, maxCommuteMin: extMaxCommuteMin() });
+    left -= pick.candidates.length;
+    // 回の上限で読めなかった案件は、次の回で初めから探す
+    if (limit > 0) seen[q.no] = nextSeen(q, seen[q.no], pick, limit);
+    if (limit > 0) plan.push({ request: q, candidates: pick.candidates });
+    if (pick.candidates.length > 0) {
+      toJudge.push(q.no);
+      writeFileSync(join(findDir, `req_${q.no}.json`), JSON.stringify({
+        request: q,
+        candidates: pick.candidates.map((c) => ({
+          id: c.id, threadId: c.engineer.sourceMailId.replace(/^sesmail_/, ''), initials: c.engineer.displayName, age: c.engineer.age, station: c.engineer.nearestStation || c.engineer.residence,
+          desiredRate: c.engineer.desiredRate, experienceYears: c.engineer.experienceYears, availableDate: c.engineer.availableDate, skills: c.engineer.skills, businessFlow: c.engineer.businessFlow ?? '',
+          mailHead: (bodyOf.get(c.engineer.id) ?? '').slice(0, 1500),
+        })),
+      }, null, 1));
+    }
+    summary.push({ no: q.no, first: pick.first, matched: pick.matched, candidates: pick.candidates.length, excluded: pick.excluded });
+  }
+  writeFileSync(join(findDir, 'plan.json'), JSON.stringify({ plan, notices, toJudge }));
+  writeFileSync(join(dir, 'find_state_after.json'), JSON.stringify(seen));
+  console.log(JSON.stringify({ engineers: engs.length, requests: requests.length, notices: notices.length, toJudge, summary }));
+} else if (phase === 'find_final') {
+  const findDir = join(dir, 'find');
+  const { plan, notices } = JSON.parse(readFileSync(join(findDir, 'plan.json'), 'utf8')) as { plan: Array<{ request: FindRequest; candidates: FindCandidate[] }>; notices: Array<{ row: number; text: string }> };
+  const results = has('find_results.json') ? read<{ values?: string[][] }>('find_results.json').values ?? [] : [];
+  const rows: Array<Array<string | number>> = [];
+  const writes: Array<{ range: string; values: Array<Array<string | number>> }> = [];
+  const missing: number[] = [];
+  const revive = (e: Engineer): Engineer => ({ ...e, receivedAt: new Date(e.receivedAt) });
+  for (const { request: q, candidates } of plan) {
+    const f = join(findDir, `judged_${q.no}.json`);
+    const judged = existsSync(f) ? (JSON.parse(readFileSync(f, 'utf8')) as FindJudgment[]) : [];
+    // 判定の無い案件は日時を書かず、次の回で同じ候補を探し直す
+    if (candidates.length > 0 && judged.length === 0) {
+      missing.push(q.no);
+      continue;
+    }
+    const added = resultRowsOf(q, candidates.map((c) => ({ ...c, engineer: revive(c.engineer), others: c.others.map(revive) })), judged, jstLabel, now);
+    rows.push(...added);
+    const total = results.slice(1).filter((r) => String(r[0] ?? '').trim() === String(q.no)).length + added.length;
+    writes.push({ range: `'${FIND_TAB}'!N${q.row}:Q${q.row}`, values: [[q.no, jstLabel(now), total, total === 0 ? '条件に合う人はまだ見つかっていません。新しく届いた要員は引き続き探します' : added.length > 0 ? `今回 ${added.length}人を追加しました` : '']] });
+  }
+  for (const n of notices) writes.push({ range: `'${FIND_TAB}'!Q${n.row}`, values: [[n.text]] });
+  const start = Math.max(results.length, 1) + 1;
+  if (rows.length > 0) writes.push({ range: `'${FIND_RESULT_TAB}'!A${start}:Y${start + rows.length - 1}`, values: rows });
+  const state = JSON.parse(readFileSync(join(dir, 'find_state_after.json'), 'utf8')) as Record<string, FindSeen>;
+  for (const no of missing) delete state[no];
+  writeFileSync(join(dir, 'find_state_after.json'), JSON.stringify(state));
+  writeFileSync(join(dir, 'find_writes.json'), JSON.stringify(writes));
+  console.log(JSON.stringify({ requests: plan.length, added: rows.length, notices: notices.length, missing }));
 } else {
   throw new Error(`PHASE が不明です: ${phase}`);
 }

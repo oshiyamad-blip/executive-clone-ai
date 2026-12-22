@@ -340,3 +340,15 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
    （自社要員の単価不足の許容は `PROPER_RATE_TOLERANCE_MAN`（既定5万円）のまま。要員リストの単価は売値＝必要な案件単価）
 8. 環境変数: `EXT_PER_RUN`（1回に判定する組の上限。既定 16）・`EXT_DAILY_CAP`（1日 JST に新しく判定する組の上限。既定 60。ユーザーの判断 2026/11/20）。**2026/11/25 14:48 の回から、ユーザーの判断で上限を外す（11/27 の継続の判断のあとも外したまま。戻すときはユーザーが決める）**（`EXT_PER_RUN=100000 EXT_DAILY_CAP=100000` を `PHASE=ext_prep` に付けて実行する。0 は「判定しない」の意味なので使わない）・`EXT_ENGINEER_LOOKBACK_DAYS`（要員メールを遡る日数。既定 7）。
 9. 試行は当初 11/27 までだったが、11/27 にユーザーの判断で続ける（終わりの日は決めていない。止めるときは ext 系の段を回さない）。
+
+## 6b. 人を探す（2026/12/22〜。ユーザーの依頼）
+
+営業が営業リストの「人を探す」タブに書いた案件（1行1件）に合う要員を、抽出済みの要員メールから探して「人を探す_結果」タブに載せる。列の並びは `src/ses/find/find.ts` の `FIND_HEADER`（A〜Q）・`FIND_RESULT_HEADER`（A〜Y）。状況が「募集中」の行だけを探し、「終了」・空は探さない。`PHASE=prep` のあとに行う（今回届いた要員も対象にするため）。全体の見送り（未着手がたまった回）では行わない。
+
+1. 「人を探す」A1:Q200 を `find_sheet.json`、「人を探す_結果」A1:Y の最後までを `find_results.json`（どちらも `{"values": […]}`）に読む。前の回の `find_state_after.json` があれば `find_state.json` に写す。「募集中」の行が無ければここで終わる
+2. `PHASE=find_prep` → `find/req_<受付No>.json`・`find/plan.json`・`find_state_after.json`。要約の `toJudge` が、AI が読む候補のある受付No
+3. `toJudge` が空でなければ `ses-find-judge.js` を `{runDir, nos}` で起動する（1案件1担当。sonnet）。元のメールを読むだけで、`find/judged_<受付No>.json` を書く
+4. `PHASE=find_final` → `find_writes.json`（`[{range, values}]`）。`missing` は判定の無かった案件で、何も書かず次の回で探し直す
+5. `find_writes.json` を本体が `update_values` で書き、読み戻して照合する。書く前に「人を探す」の A:N を読み直し、行が動いていたら `find_sheet.json` を作り直して 2 からやり直す（機械の列は行番号で書くため）。営業の入力列（「人を探す」A〜M、「人を探す_結果」N・O と既存の行の M）には書かない。結果タブの行が足りなければ `appendDimension` で足す
+6. 新しく載せた人数を、受付No ごとに最後の報告と実行ログの改善の欄に書く（要員の名前・会社名は書かない）。メールは送らない
+
