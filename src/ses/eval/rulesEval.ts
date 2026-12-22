@@ -270,7 +270,8 @@ import { hasResaleRestriction, projectAllowedDepth, engineerDepth, projectBlocks
 import { selectExternalPairs, extPairId, extTitleKey, extPersonKey, samePersonKey } from '../external/select.js';
 import { externalHardMismatch, externalHardMismatches } from '../external/hardRules.js';
 import { extPriorityOf, extRowOf, nextExtRow, EXT_HEADER, EXT_LAST_COLUMN, extHeaderRow } from '../external/sheet.js';
-import { extPerRun, extDailyCap, extEngineerLookbackDays } from '../config.js';
+import { planExtTidy, archiveRowValues, nextExtNo, EXT_ARCHIVE_HEADER, EXT_ARCHIVE_TAB } from '../external/tidy.js';
+import { extPerRun, extDailyCap, extEngineerLookbackDays, extKeepHours } from '../config.js';
 
 let passed = 0;
 let failed = 0;
@@ -6515,6 +6516,7 @@ async function main(): Promise<void> {
     salesKeepChecks();
     externalMatchChecks();
     fillAgentChecks();
+    externalTidyChecks();
     stationCommuteChecks();
     await claudeCodeChecks();
   } finally {
@@ -7718,6 +7720,45 @@ function externalMatchChecks(): void {
   check('次の行は表の下・No は最大+1・既存 ID を返す', nx.row === 3 && nx.no === 6 && nx.ids.has('ext_a_b'));
   const empty = nextExtRow([]);
   check('タブが空なら2行目・No は 1 から', empty.row === 2 && empty.no === 1);
+}
+
+function externalTidyChecks(): void {
+  section('外部マッチ: 片付け（planExtTidy。見送り・クローズ・放置の行を控えのタブへ）');
+  const now = '2026/10/10 12:00';
+  const old = '2026/10/07 12:00'; // ちょうど72時間前
+  const recent = '2026/10/07 13:00'; // 71時間前
+  const rowOf = (cells: Record<string, string>) => EXT_HEADER.map((n) => cells[n] ?? '');
+  const row = (key: string, cells: Record<string, string> = {}) => rowOf({ No: '1', 対応状況: '未着手', 追加日時: old, ID: `ext_eng_${key}_proj_${key}`, ...cells });
+  const plan = (rows: string[][], keep = 72) => planExtTidy([extHeaderRow(), ...rows], now, keep);
+  const reasons = (rows: string[][], keep = 72) => plan(rows, keep).archive.map((a) => a.reason).join(',');
+
+  const closed = plan([row('a', { 対応状況: '見送り', 追加日時: recent, 見送り理由: '単価が安い' }), row('b', { 対応状況: 'クローズ', 追加日時: now }), row('c', { 対応状況: '見送り' })]);
+  check('見送り・クローズは年数に関係なく控える（行番号は見出しを1行目とした昇順）', closed.archive.map((a) => `${a.row}${a.reason}`).join(',') === '2見送り,3クローズ,4見送り' && closed.kept === 0 && closed.counts['見送り'] === 2 && closed.counts['クローズ'] === 1, JSON.stringify(closed));
+  const active = plan(['提案済', '面談調整', '面談済', '成約'].map((s, i) => row(`s${i}`, { 対応状況: s })));
+  check('提案済・面談調整・面談済・成約は古くても残す', active.archive.length === 0 && active.kept === 4, JSON.stringify(active));
+  check('未着手・入力なしで72時間以上は期限切れ（空の対応状況も同じ）', reasons([row('a'), row('b', { 対応状況: '' })]) === '期限切れ,期限切れ');
+  check('71時間の行は残す', plan([row('a', { 追加日時: recent })]).archive.length === 0);
+  check('人の入力の列（見送り理由・担当営業・メモ・精度チェック・精度メモ）に何か入っていれば残す', ['見送り理由', '担当営業', 'メモ', '精度チェック', '精度メモ'].every((n) => plan([row('a', { [n]: 'x' })]).archive.length === 0));
+  check('EXT_KEEP_HOURS=0 なら期限切れにしない（見送りは控える）', reasons([row('a'), row('b', { 対応状況: '見送り' })], 0) === '見送り');
+  check('EXT_KEEP_HOURS の既定は72・0 を指定できる', withEnv({ EXT_KEEP_HOURS: undefined }, extKeepHours) === 72 && withEnv({ EXT_KEEP_HOURS: '0' }, extKeepHours) === 0);
+  check('追加日時が読めない行は残す', plan([row('a', { 追加日時: '' }), row('b', { 追加日時: '10/1ごろ' })]).archive.length === 0);
+  check('時が1桁の追加日時も読む', reasons([row('a', { 追加日時: '2026/10/01 8:27' })]) === '期限切れ');
+  check('何も入っていない行は数えない', plan([rowOf({})]).kept === 0 && plan([rowOf({})]).archive.length === 0);
+
+  const same = (key: string, cells: Record<string, string> = {}) => row(key, { 追加日時: recent, ID: `ext_eng_${key}_proj_same`, ...cells });
+  const wave = plan([
+    same('a', { 対応状況: '見送り', 見送り理由: '募集終了' }),
+    same('b'),
+    same('c', { 対応状況: '提案済' }),
+    same('d', { メモ: '確認中' }),
+    row('e', { 追加日時: recent }),
+  ]);
+  check('募集終了の波及は同じ案件の未着手・入力なしの行だけ（提案済・入力あり・別の案件は残す）', wave.archive.map((a) => `${a.row}${a.reason}`).join(',') === '2見送り,3募集終了' && wave.kept === 3, JSON.stringify(wave));
+
+  const values = archiveRowValues(row('a').slice(0, 29), '期限切れ', now);
+  check('控えの行は32列で、AF に理由と日時', values.length === 32 && EXT_ARCHIVE_HEADER.length === 32 && EXT_ARCHIVE_HEADER[31] === '控えた理由' && values[31] === `期限切れ ${now}` && values[30] === '' && EXT_ARCHIVE_TAB === '外部マッチ_控え');
+  const archive = [EXT_ARCHIVE_HEADER, archiveRowValues(row('a', { No: '40' }), '見送り', now)];
+  check('No の採番は控えの No の最大も超える', nextExtNo(6, archive) === 41 && nextExtNo(50, archive) === 50 && nextExtNo(3, []) === 3);
 }
 
 function stationCommuteChecks(): void {

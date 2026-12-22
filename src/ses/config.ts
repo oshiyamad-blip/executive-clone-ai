@@ -807,6 +807,11 @@ export function salesKeepHours(): number {
   return envNum('SALES_KEEP_HOURS', 48, { min: 0 });
 }
 
+// 外部マッチで、未着手のまま入力の無い行を「追加日時」からこの時間で控えのタブへ移す。0 で期限切れにしない
+export function extKeepHours(): number {
+  return envNum('EXT_KEEP_HOURS', 72, { min: 0 });
+}
+
 // 営業リストの「期限切れ」タブ（候補から外れて消した行の控え）に残す行数。超えたら古い行（上）から消す。0 で上限なし
 export function salesExpiredKeep(): number {
   return envNum('SALES_EXPIRED_KEEP', 3000, { min: 0, int: true });
