@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { commuteDistanceOf } from '../commute.js';
 import { areaMismatch, engineerNeedsFullRemote } from '../external/hardRules.js';
+import { engineerMaxAttend, projectAttend, remoteMismatch } from '../remoteFit.js';
 import { skillMatch } from '../pricing.js';
 import { parseJstLabel } from '../trial/jstLabel.js';
 import type { Engineer, RemoteOption } from '../../types/index.js';
@@ -109,7 +110,8 @@ export function mismatchOf(q: FindRequest, e: Engineer, text: string, maxCommute
   if (q.ageMax !== null && e.age !== null && e.age > q.ageMax) return 'age';
   const remote = REMOTE[q.attend];
   if (!q.location || !remote || remote === 'full') return null;
-  if (engineerNeedsFullRemote(text)) return 'remote';
+  const attend = projectAttend({ remote }, q.memo);
+  if (remoteMismatch(engineerMaxAttend(text, e.remoteWish), attend) || (engineerNeedsFullRemote(text) && attend !== 0.5)) return 'remote';
   if (areaMismatch(e, { title: q.title, businessFlow: '', remote, location: q.location }, '')) return 'area';
   const min = commuteMinutesOf(q, e);
   return maxCommuteMin > 0 && min !== null && min > maxCommuteMin ? 'commute' : null;

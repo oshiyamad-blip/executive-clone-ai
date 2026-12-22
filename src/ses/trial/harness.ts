@@ -35,7 +35,7 @@ import { buildProperCandidates, dedupeProjects, selectPairsForJudge, pickAuditPa
 import { rosterEngineersFromValues, skillSheetText } from '../proper/roster.js';
 import { groupSimilarEngineers } from '../proper/group.js';
 import { planFanout, type PendingPair, type JudgedRow } from './fanout.js';
-import { planSalesUpdate, maxNoOf, salesPriorityOf, salesRowOf, staffListValues, staffFilterFormula, staffTabName, summaryValues, jstLabel, closedStateOf, expiredIdsOf, closedKeyOf, closedByMail, mailRefOf, projectIdOf, SALES_EXPIRED_TAB, SALES_COLUMNS, SALES_CLOSED_STATUS, type ClosedState } from '../proper/salesList.js';
+import { planSalesUpdate, maxNoOf, salesPriorityOf, salesRowOf, staffListValues, staffFilterFormula, staffTabName, summaryValues, jstLabel, closedStateOf, expiredIdsOf, closedKeyOf, closedByMail, mailRefOf, projectIdOf, isClosingStatus, SALES_EXPIRED_TAB, SALES_COLUMNS, SALES_CLOSED_STATUS, type ClosedState } from '../proper/salesList.js';
 import { bodyHeadShortPct, quoteMissingPct, type GapJudgment } from './bodyHeadGap.js';
 import { buildEngineer, type RawEngineer } from '../extract.js';
 import { dedupeEngineers } from '../store.js';
@@ -44,8 +44,11 @@ import { extOwnEngineer, extKeyOf } from '../external/profile.js';
 import { selectExternalPairs, extPairId, extTitleKey, extPersonKey } from '../external/select.js';
 import { normalizeExtJudgment } from '../external/judgmentShape.js';
 import { externalHardMismatch } from '../external/hardRules.js';
-import { EXT_HEADER, EXT_LAST_COLUMN, EXT_TAB, extHeaderRow, extPriorityOf, extRowOf, nextExtRow } from '../external/sheet.js';
+import { EXT_HEADER, EXT_LAST_COLUMN, EXT_TAB, extColumnLetter, extHeaderRow, extPriorityOf, extRowOf, nextExtRow } from '../external/sheet.js';
 import { EXT_ARCHIVE_HEADER, EXT_ARCHIVE_TAB, archiveRowValues, nextExtNo, planExtTidy } from '../external/tidy.js';
+import { overCapRows } from '../external/cap.js';
+import { interviewPassedNote, startMismatchNote, withRowNotes } from '../rowNotes.js';
+import { rateFromText } from '../textRate.js';
 import { EXT_SCREEN_RULES, extListedOf, screenExtPair, type ExtScreenRule } from '../external/screen.js';
 import {
   FIND_HEADER, FIND_RESULT_HEADER, FIND_RESULT_TAB, FIND_TAB, nextSeen, parseFindRequests, pickCandidates, resultRowsOf,
@@ -144,6 +147,7 @@ function projectsOf(rows: OutRow[]): { projects: Project[]; closed: number; fail
         const titles = ps.map((x) => (x as { title: string }).title);
         const detail = withListPageLine(attach(r, projectExcerpt(r.bodyHead ?? '', titles, i), { titles, index: i }).detail, r.listPageUrl);
         if (detail) p.detail = detail;
+        if (p.rateMin === null && p.rateMax === null && detail) Object.assign(p, rateFromText(detail) ?? {});
         p.replyTarget = { from: r.from ?? '', to: '', cc: '', subject: r.subject ?? '', messageId: '', references: '' };
         if (r.extraction?.injectionSuspected) p.injectionSuspected = true;
         projects.push(p);
@@ -530,6 +534,22 @@ if (phase === 'prompts') {
     writes.push({ range: `'全体'!A${u.row}:${letter(first - 1)}${u.row}`, values: [u.values.slice(0, first)] });
     writes.push({ range: `'全体'!${letter(last + 1)}${u.row}:${letter(HEADER.length - 1)}${u.row}`, values: [u.values.slice(last + 1)] });
   }
+  // 稼働開始が変わった・面談の予定日が過ぎたときの注記は、判定し直さない今の行の「確認事項」（機械の列）にも付け直す
+  const updated = new Set(plan.updates.map((u) => u.row));
+  let noted = 0;
+  sheetValues(existing).slice(1).forEach((r, i) => {
+    const cell = String(r[COL['確認事項']] ?? '');
+    if (updated.has(i + 2) || isClosingStatus(String(r[COL['対応状況']] ?? '').trim())) return;
+    const received = new Date(parseJstLabel(String(r[COL['受信日時']] ?? '')));
+    const owner = list.find((e) => canonical(String(r[COL['ID']] ?? '')).startsWith(`ownmatch_${e.id}_`));
+    const want = withRowNotes(cell, [
+      startMismatchNote(String(r[COL['開始']] ?? ''), owner?.availableFrom, received),
+      interviewPassedNote(`${r[COL['メール件名']] ?? ''}\n${r[COL['案件詳細（メール本文より）']] ?? ''}`, received, now),
+    ]);
+    if (want === cell) return;
+    noted += 1;
+    writes.push({ range: `'全体'!${letter(COL['確認事項'])}${i + 2}`, values: [[want]] });
+  });
   let next = existing.length + 2;
   for (const r of plan.appends) writes.push({ range: `'全体'!A${next++}`, values: [r] });
   const chunks: Array<typeof writes> = [];
@@ -555,7 +575,7 @@ if (phase === 'prompts') {
     closedRows: plan.closedRows,
     closedStatus: SALES_CLOSED_STATUS,
   }, null, 1));
-  console.log(JSON.stringify({ gated: false, audited: stats.audited, auditHits: stats.auditHits, auditHitKeys, judge: stats, fresh: fresh.length, updates: plan.updates.length, appends: plan.appends.length, deletes: plan.deleteIds.length, rekeyed: plan.rekeyed, belowMinPriority: plan.belowMin, keptRecent: plan.keptRecent, resendKept: plan.resendKept, closes: plan.closeIds.length, expires: plan.expireIds.length, ends: plan.endedIds.length, chunks: chunks.length }));
+  console.log(JSON.stringify({ gated: false, audited: stats.audited, auditHits: stats.auditHits, auditHitKeys, judge: stats, fresh: fresh.length, updates: plan.updates.length, appends: plan.appends.length, deletes: plan.deleteIds.length, rekeyed: plan.rekeyed, belowMinPriority: plan.belowMin, keptRecent: plan.keptRecent, resendKept: plan.resendKept, closes: plan.closeIds.length, expires: plan.expireIds.length, ends: plan.endedIds.length, noted, chunks: chunks.length }));
 } else if (phase === 'labels') {
   const { list, projects, judged, candidates } = await judgedCandidates();
   const store = labelsDir();
@@ -763,7 +783,8 @@ if (phase === 'prompts') {
   let nextNo = nextExtNo(next.no, archive);
   const listed = [...extListedOf(values), ...extListedOf(archive)];
   const screened = Object.fromEntries(EXT_SCREEN_RULES.map((r) => [r, 0])) as Record<ExtScreenRule, number>;
-  const screenedRows: Array<{ id: string; engineer: string; title: string; rule: ExtScreenRule }> = [];
+  const screenedRows: Array<{ id: string; engineer: string; title: string; rule: ExtScreenRule | 'projectCap' }> = [];
+  const fresh: Array<{ id: string; priority: string; engineer: Engineer; project: Project; row: Array<string | number> }> = [];
   let rateUnknown = 0;
   let nextRow = next.row;
   const counts = { A: 0, B: 0 };
@@ -808,20 +829,45 @@ if (phase === 'prompts') {
         continue;
       }
       listed.push({ initials: engineer.displayName, title: project.title, company: engineer.agentCompany, rate: engineer.desiredRate });
-      if (typeof projectRate !== 'number' || typeof engineer.desiredRate !== 'number') rateUnknown += 1;
-      const row = extRowOf({ no: nextNo, priority, engineer, project, judgment: j, addedAt: now });
-      writes.push({ range: `'${EXT_TAB}'!A${nextRow}:${EXT_LAST_COLUMN}${nextRow}`, values: [row] });
-      notify.push({ no: nextNo, priority, engineer: engineer.displayName, project: project.title, rate: engineer.desiredRate, projectRate: project.rateMax ?? project.rateMin });
-      counts[priority.startsWith('A') ? 'A' : 'B'] += 1;
+      fresh.push({ id, priority, engineer, project, row: extRowOf({ no: 0, priority, engineer, project, judgment: j, addedAt: now }) });
       next.ids.add(id);
-      nextNo += 1;
-      nextRow += 1;
     }
   }
+  // 同じ案件は、今の行と合わせて評価の高い順に上限まで。押し出された今の行は、次の回の片付け（ext_tidy）が控えへ移す
+  const body = values.slice(1);
+  const over = overCapRows([...body, ...fresh.map((f) => f.row)]);
+  let overCap = 0;
+  fresh.forEach((f, i) => {
+    const { engineer, project, priority } = f;
+    if (over.has(body.length + i)) {
+      overCap += 1;
+      screenedRows.push({ id: f.id, engineer: engineer.displayName, title: project.title, rule: 'projectCap' });
+      return;
+    }
+    const projectRate = project.rateMax ?? project.rateMin;
+    if (typeof projectRate !== 'number' || typeof engineer.desiredRate !== 'number') rateUnknown += 1;
+    f.row[EXT_HEADER.indexOf('No')] = nextNo;
+    writes.push({ range: `'${EXT_TAB}'!A${nextRow}:${EXT_LAST_COLUMN}${nextRow}`, values: [f.row] });
+    notify.push({ no: nextNo, priority, engineer: engineer.displayName, project: project.title, rate: engineer.desiredRate, projectRate });
+    counts[priority.startsWith('A') ? 'A' : 'B'] += 1;
+    nextNo += 1;
+    nextRow += 1;
+  });
+  const displaced = body.filter((_, i) => over.has(i)).length;
+  // 面談の予定日は日がたつと過ぎるので、今の行の「確認すること」（機械の列）にも注記を付け直す
+  const at = (r: string[], name: string): string => String(r[EXT_HEADER.indexOf(name)] ?? '');
+  const noteColumn = extColumnLetter(EXT_HEADER.indexOf('確認すること'));
+  const notes = body.flatMap((r, i) => {
+    if (isClosingStatus(at(r, '対応状況').trim())) return [];
+    const cell = at(r, '確認すること');
+    const want = withRowNotes(cell, [interviewPassedNote(`${at(r, '案件の件名')}\n${at(r, '案件詳細（メール本文より）')}`, new Date(parseJstLabel(at(r, '案件の受信日時'))), now)]);
+    return want === cell ? [] : [{ range: `'${EXT_TAB}'!${noteColumn}${i + 2}`, values: [[want]] }];
+  });
+  writeFileSync(join(dir, 'ext_notes.json'), JSON.stringify(notes));
   writeFileSync(join(dir, 'ext_writes.json'), JSON.stringify(writes));
   writeFileSync(join(dir, 'ext_notify.json'), JSON.stringify(notify, null, 1));
   writeFileSync(join(dir, 'ext_screened.json'), JSON.stringify(screenedRows, null, 1));
-  console.log(JSON.stringify({ judged, normalized, appended: writes.length, A: counts.A, B: counts.B, rateUnknown, dropped, hardDropped, highRateDropped, screened }));
+  console.log(JSON.stringify({ judged, normalized, appended: writes.length, A: counts.A, B: counts.B, rateUnknown, dropped, hardDropped, highRateDropped, screened, overCap, displaced, notes: notes.length }));
 } else if (phase === 'ext_tidy') {
   const values = read<{ values?: string[][] }>('ext_sheet.json').values ?? [];
   const archive = has('ext_archive.json') ? read<{ values?: string[][] }>('ext_archive.json').values ?? [] : [];

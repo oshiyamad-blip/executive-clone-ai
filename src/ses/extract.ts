@@ -17,6 +17,7 @@ import { normalizeSkills, normalizeRequirementLists, requirementMembers, SKILL_I
 import { tallySkillTokens } from './skillStats.js';
 import { normalizePrefecture, isFullRemoteLocation, coarseResidence } from './prefecture.js';
 import { normalizeRate, type RateUnit } from './pricing.js';
+import { rateFromText } from './textRate.js';
 import { jstDateOf, resolveItemDate, PAST_TOLERANCE_DAYS } from './dates.js';
 import { EXPECTED_EXTRACTIONS } from './fixtures/expectedExtractions.js';
 import { sanitizeListItem } from '../database/mapping.js';
@@ -1025,6 +1026,13 @@ function skillYearsOf(v: unknown): Array<{ skill: string; years: number }> {
 }
 
 // 抽出結果（LLMの出力）→ 案件。単金・日付の検証と補正はここで決定的に行う（numbers=null は原文照合を省く）
+// 単価の欄が空でも、条件の文に「目安60万程度」などと書かれていればその額を使う
+function ratesOf(raw: RawProject, numbers: Set<string> | null): { rateMin: number | null; rateMax: number | null } {
+  const rates = orderedRates(verifiedRate(raw.rateMin, raw.rateUnit, numbers), verifiedRate(raw.rateMax, raw.rateUnit, numbers));
+  if (rates.rateMin !== null || rates.rateMax !== null || raw.rateMin !== null || raw.rateMax !== null) return rates;
+  return rateFromText(raw.businessFlow ?? '') ?? rates;
+}
+
 export function buildProject(raw: RawProject, mail: SesRawMail, index: number, numbers: Set<string> | null): Project {
   const { required: requiredSkills, preferred: preferredSkills } = normalizeRequirementLists(
     requirementItems(stringArray(raw.requiredSkills)),
@@ -1037,7 +1045,7 @@ export function buildProject(raw: RawProject, mail: SesRawMail, index: number, n
     title: raw.title,
     requiredSkills,
     preferredSkills,
-    ...orderedRates(verifiedRate(raw.rateMin, raw.rateUnit, numbers), verifiedRate(raw.rateMax, raw.rateUnit, numbers)),
+    ...ratesOf(raw, numbers),
     location: raw.location,
     prefecture: normalizePrefecture(raw.location),
     remote: raw.remote,

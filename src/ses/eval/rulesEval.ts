@@ -274,6 +274,10 @@ import { selectExternalPairs, extPairId, extTitleKey, extPersonKey, samePersonKe
 import { externalHardMismatch, externalHardMismatches } from '../external/hardRules.js';
 import { extPriorityOf, extRowOf, nextExtRow, EXT_HEADER, EXT_LAST_COLUMN, extHeaderRow } from '../external/sheet.js';
 import { planExtTidy, archiveRowValues, nextExtNo, EXT_ARCHIVE_HEADER, EXT_ARCHIVE_TAB } from '../external/tidy.js';
+import { overCapRows } from '../external/cap.js';
+import { engineerMaxAttend, projectAttend, remoteMismatch } from '../remoteFit.js';
+import { interviewDateOf, interviewPassedNote, startMismatchNote, withRowNotes } from '../rowNotes.js';
+import { rateFromText } from '../textRate.js';
 import { extPerRun, extDailyCap, extEngineerLookbackDays, extKeepHours } from '../config.js';
 
 let passed = 0;
@@ -6592,6 +6596,7 @@ async function main(): Promise<void> {
     externalTidyChecks();
     externalScreenChecks();
     findPeopleChecks();
+    rowNoteChecks();
     stationCommuteChecks();
     await claudeCodeChecks();
   } finally {
@@ -7946,6 +7951,54 @@ function externalTidyChecks(): void {
   check('控えの行は32列で、AF に理由と日時', values.length === 32 && EXT_ARCHIVE_HEADER.length === 32 && EXT_ARCHIVE_HEADER[31] === '控えた理由' && values[31] === `期限切れ ${now}` && values[30] === '' && EXT_ARCHIVE_TAB === '外部マッチ_控え');
   const archive = [EXT_ARCHIVE_HEADER, archiveRowValues(row('a', { No: '40' }), '見送り', now)];
   check('No の採番は控えの No の最大も超える', nextExtNo(6, archive) === 41 && nextExtNo(50, archive) === 50 && nextExtNo(3, []) === 3);
+}
+
+function rowNoteChecks(): void {
+  section('文の中の単価（rateFromText）');
+  const rate = (t: string) => { const r = rateFromText(t); return r ? `${r.rateMin ?? ''}~${r.rateMax ?? ''}` : ''; };
+  const RATES: Array<[string, string]> = [
+    ['単価：スキル見合い（目安60万程度）', '60~60'], ['単価: スキル見合い(目安60~65万)', '60~65'], ['単金の目安: ～45万前後', '~45'], ['単価：70万〜', '70~'],
+    ['単価：スキル見合い', ''], ['単価: スキル見合い / 精算: 140~180h', ''], ['金額：年収500万', ''], ['単価：総額240万', ''], ['単価: 0.6人月 50万', ''], ['単価: 日額3万', ''], ['予算：800万', ''], ['60万人が使うサービス', ''],
+  ];
+  for (const [t, want] of RATES) check(`「${t}」→ ${want || '読まない'}`, rate(t) === want, rate(t));
+
+  section('フルリモート希望と出社の頻度（remoteFit）');
+  const MAX: Array<[string, number | null]> = [
+    ['稼働形態：フルリモート', 0.5], ['フルリモート希望(初日出社可)', 0.5], ['フルリモート希望(初日/必要時の出社相談可能)', 0.5], ['単価:75万(相談可) フルリモートのみ対応', 0.5],
+    ['フルリモート希望（週1〜2出社可）', 2], ['フルリモート(週2.3日出社可)', 3], ['フルリモート優先', null], ['フルリモート(相談可)', null], ['フルリモート or リモート併用', null], ['出社可', null],
+  ];
+  for (const [t, want] of MAX) check(`要員「${t}」→ ${want ?? '外さない'}`, engineerMaxAttend(t, t === '出社可' ? 'unknown' : 'full') === want, String(engineerMaxAttend(t, 'full')));
+  const attend = (t: string, remote: 'partial' | 'full' | 'none' | 'unknown' = 'partial') => projectAttend({ remote }, t);
+  check('案件: 週3日出社→3・週2日リモート→3・月1回出社→0.5・頻度の無い一部出社→some・常駐→5・フルリモート→0・不明→null',
+    attend('週3日出社') === 3 && attend('週2日リモート') === 3 && attend('月1回出社') === 0.5 && attend('') === 'some' && attend('', 'none') === 5 && attend('', 'full') === 0 && attend('', 'unknown') === null);
+  check('月1回・初日だけの出社は、フルリモート希望の要員と合う', !remoteMismatch(0.5, 0.5) && !remoteMismatch(0.5, 0) && remoteMismatch(0.5, 1) && remoteMismatch(0.5, 'some'));
+  check('週1出社まで可の要員は週1の案件に合い、週3には合わない。読み取れない側があれば外さない', !remoteMismatch(1, 1) && remoteMismatch(1, 3) && !remoteMismatch(1, 'some') && !remoteMismatch(null, 5) && !remoteMismatch(0.5, null));
+
+  section('日付の注記（rowNotes）');
+  const got = new Date('2026-12-14T10:00:00+09:00');
+  const IV: Array<[string, string | null]> = [
+    ['【12/21(月)10:00~面談予定!】Java案件', '2026-12-21'], ['16日Web面談あり', '2026-12-16'], ['面談日:12/21', '2026-12-21'], ['本日面談', '2026-12-14'], ['明日面談予定', '2026-12-15'], ['1/7(木)14時から面談', '2027-01-07'],
+    ['1/1面談', null], ['1月~/面談1回', null], ['面談:2回(1/2弊社WEB面談、2/2対面面談)', null], ['面談:1回', null],
+  ];
+  for (const [t, want] of IV) check(`面談の日「${t}」→ ${want ?? 'なし'}`, interviewDateOf(t, got) === want, String(interviewDateOf(t, got)));
+  const note = (day: string) => interviewPassedNote('12/16 面談予定', got, new Date(`${day}T09:00:00+09:00`));
+  check('面談の日の翌日から注記が付く（当日は付かない）', note('2026-12-16') === '' && note('2026-12-17') === '面談予定日（12/16）が過ぎている。まだ募集中かを確認', note('2026-12-17'));
+  const start = (t: string, from: string | null = '2027-02-01') => startMismatchNote(t, from, got);
+  check('開始が要員の稼働開始の月より早ければ注記', start('1月').includes('案件は1月、要員は2月から') && start('2027年1月~3月') !== '' && start('即日').includes('即日'), start('1月'));
+  check('2月・1月or2月・1月以降・相談可・稼働開始が不明なら付けない', ['2月', '3月', '1月or2月', '1月以降', '1月（相談可）', ''].every((t) => start(t) === '') && start('1月', null) === '');
+  const once = withRowNotes('本人の希望: Java', [start('1月'), '']);
+  check('注記は先頭に1行・付け直しても増えず、当てはまらなくなれば消える', once.split('\n').length === 2 && withRowNotes(once, [start('1月'), '']) === once && withRowNotes(once, ['', '']) === '本人の希望: Java');
+
+  section('外部マッチ: 同じ案件に載せる人数の上限（overCapRows）');
+  const row = (cells: Record<string, string>) => EXT_HEADER.map((n) => ({ 案件名: '販売管理システムの刷新', 勤務地: '品川駅', 対応状況: '未着手', 優先度: 'B', ...cells } as Record<string, string>)[n] ?? '');
+  const over = (rows: string[][], max = 3) => [...overCapRows(rows, max)].sort((a, b) => a - b).join(',');
+  const A = { 優先度: 'A（強く推奨）' };
+  check('3人までは外さず、4人目からは優先度の低い行を外す', over([row({}), row({}), row({})]) === '' && over([row({}), row(A), row(A), row(A)]) === '0');
+  check('同じ優先度なら必須の△が少ない行を残す', over([row({ 判定の理由: '△ 必須: Java' }), row({ 判定の理由: '○ 必須: Java' }), row(A), row(A)]) === '0');
+  check('営業が手を付けた行（提案済・メモあり）は外さず、枠を使う', over([row({ 対応状況: '提案済' }), row({ メモ: '確認中' }), row(A), row(A)]) === '3');
+  check('見送りの行は数えない・勤務地が違えば別の案件・0なら上限なし', over([row({ 対応状況: '見送り' }), row({}), row({}), row({})]) === '' && over([row({ 勤務地: '大阪市' }), row({}), row({}), row({})]) === '' && over([row({}), row({}), row({}), row({})], 0) === '');
+  const tidy = planExtTidy([extHeaderRow(), ...['a', 'b', 'c', 'd'].map((k) => row({ No: '1', ID: `ext_eng_${k}_proj_x`, 追加日時: '2026/12/14 10:00' }))], '2026/12/14 12:00', 72);
+  check('片付け: 上限を超えた行は「人数の上限」で控えへ移す', tidy.counts['人数の上限'] === 1 && tidy.archive[0]?.reason === '人数の上限' && tidy.kept === 3, JSON.stringify(tidy.counts));
 }
 
 function stationCommuteChecks(): void {
