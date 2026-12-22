@@ -7768,7 +7768,7 @@ function externalScreenChecks(): void {
   section('外部マッチ: 書き込み前の絞り込み（screenExtPair）');
   type Over = { e?: Partial<ExtScreenInput['engineer']>; p?: Partial<ExtScreenInput['project']>; mailText?: string; checks?: Array<[string, string]>; listed?: ExtScreenInput['listed'] };
   const run = (o: Over = {}) => screenExtPair({
-    engineer: { displayName: 'A.B.', desiredRate: 60, nearestStation: '', residence: '', ...o.e },
+    engineer: { displayName: 'A.B.', agentCompany: '架空商事', desiredRate: 60, nearestStation: '', residence: '', ...o.e },
     mailText: o.mailText ?? '',
     project: { title: '架空の在庫管理システム開発', businessFlow: '', requiredSkills: ['Java'], location: '東京都', remote: 'partial', rateMax: 65, rateMin: null, detail: '架空の作業内容', ...o.p },
     checks: (o.checks ?? [['必須', 'met']]).map(([kind, status]) => ({ requirement: 'x', kind, status, evidence: '' })) as unknown as ExtScreenInput['checks'],
@@ -7790,7 +7790,15 @@ function externalScreenChecks(): void {
   check('絞り込み: 通勤の見込みが90分を超えれば外す。近い・フルリモートは通す', run(far) === 'commute' && run({ e: { nearestStation: '新宿駅' }, p: far.p }) === null && run({ e: far.e, p: { location: '東京駅', remote: 'full' } }) === null);
   const listed = extListedOf([['No', '要員', '案件名'], ['1', 'B.A', '【急募】架空の在庫管理システム開発（増員）']]);
   check('絞り込み: 同じ案件名で、イニシャルが同じか逆順の行があれば重複。案件名か人が違えば通す',
-    run({ listed }) === 'duplicate' && run({ e: { displayName: 'Ｂ．Ａ' }, listed }) === 'duplicate' && run({ e: { displayName: 'A.C.' }, listed }) === null && run({ p: { title: '架空の給与計算システム保守' }, listed }) === null && run({ e: { displayName: '' }, listed: [{ initials: '', title: '架空の在庫管理システム開発' }] }) === null);
+    run({ listed }) === 'duplicate' && run({ e: { displayName: 'Ｂ．Ａ' }, listed }) === 'duplicate' && run({ e: { displayName: 'A.C.' }, listed }) === null && run({ p: { title: '架空の給与計算システム保守' }, listed }) === null && run({ e: { displayName: '' }, listed: [{ initials: '', title: '架空の在庫管理システム開発', company: '', rate: null }] }) === null);
+  const anon = { displayName: '（イニシャル不明）' };
+  const anonListed = extListedOf([['No', '要員', '要員の所属', '希望単価(万)', '案件名'], ['1', '（イニシャル不明）', '架空　商事', '６０', '架空の在庫管理システム開発']]);
+  check('絞り込み: イニシャル不明同士は、案件名・所属の会社・希望単価がそろえば重複',
+    run({ e: anon, listed: anonListed }) === 'duplicate');
+  check('絞り込み: イニシャル不明でも、単価・会社・案件名の違い、単価や会社の不明、片方だけ不明は通す',
+    run({ e: { ...anon, desiredRate: 62 }, listed: anonListed }) === null && run({ e: { ...anon, agentCompany: '架空物産' }, listed: anonListed }) === null && run({ e: { ...anon, desiredRate: null }, listed: anonListed }) === null &&
+    run({ e: { ...anon, agentCompany: '' }, listed: anonListed.map((x) => ({ ...x, company: '' })) }) === null && run({ e: anon, p: { title: '架空の給与計算システム保守' }, listed: anonListed }) === null &&
+    run({ listed: anonListed }) === null && run({ e: anon, listed: anonListed.map((x) => ({ ...x, initials: 'A.B.' })) }) === null);
   const saved = { ...process.env };
   try {
     Object.assign(process.env, { EXT_MAX_RATE_GAP_MAN: '0', EXT_DROP_LECTURER: 'false', EXT_MAX_CLOSE_REQUIRED: '2', EXT_MAX_COMMUTE_MIN: '0' });
