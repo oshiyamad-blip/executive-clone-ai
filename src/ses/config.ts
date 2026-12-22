@@ -922,6 +922,24 @@ export function properHurdleRules(): boolean {
   return !(v === 'false' || v === '0');
 }
 
+// 外部マッチの書き込み前の絞り込み（src/ses/external/screen.ts）
+// 両方の単価が分かる組で、差がこの額（万円/月）以上なら載せない。0 で無効
+export function extMaxRateGapMan(): number {
+  return envNum('EXT_MAX_RATE_GAP_MAN', 15, { min: 0 });
+}
+// 講師の案件を載せない。false で無効
+export function extDropLecturer(): boolean {
+  return envBool('EXT_DROP_LECTURER', true);
+}
+// 必須の「近い経験」（△）をいくつまで許すか。0 なら1つも許さない
+export function extMaxCloseRequired(): number {
+  return envNum('EXT_MAX_CLOSE_REQUIRED', 1, { min: 0, int: true });
+}
+// 片道の通勤の見込みがこの分を超えたら載せない。0 で無効
+export function extMaxCommuteMin(): number {
+  return envNum('EXT_MAX_COMMUTE_MIN', 90, { min: 0 });
+}
+
 // 案件の必須に性別の指定があるとき、合わない性別の自社社員を判定に回さない。false/0 で無効（既定は有効）
 export function properGenderGate(): boolean {
   const v = env('PROPER_GENDER_GATE').toLowerCase();
