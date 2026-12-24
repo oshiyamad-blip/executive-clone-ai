@@ -7719,6 +7719,13 @@ function externalMatchChecks(): void {
   check('samePersonKey: 接頭辞は2文字以上のときだけ同じ人', samePersonKey('GW|a.example', 'GWQ|a.example') && !samePersonKey('G|a.example', 'GWQ|a.example') && !samePersonKey('GW|a.example', 'GWQ|b.example') && !samePersonKey('', 'GW|a.example'));
   const inRun = selectExternalPairs({ ...base, projects: gProj, engineers: [gwq({ id: 'eng_g1', displayName: 'G.W.', desiredRate: 60 }), gwq({ id: 'eng_g2', displayName: 'G.W.Q.', desiredRate: 60 })] });
   check('同じ回で同じ人（G.W. と G.W.Q.）が別の要員IDで同じ案件と2行になる組は1つ残す', inRun.pairs.length === 1 && inRun.stats.samePersonInRun === 1, JSON.stringify(inRun.stats));
+  const pre = (_: Engineer, p: Project) => (p.id === 'p1' ? ('rateGap' as const) : null);
+  const preHit = selectExternalPairs({ ...base, projects: [pj('p1'), pj('p2')], engineers: [en('e1')], preScreen: pre });
+  check('preScreen が当たった組は選ばず、規則ごとに preScreened に数える', ids(preHit).join() === 'ext_eng_e1_p2' && preHit.stats.preScreened.rateGap === 1 && Object.keys(preHit.stats.preScreened).length === 1, JSON.stringify(preHit.stats));
+  const preFill = selectExternalPairs({ ...base, projects: [pj('p1'), pj('p2')], engineers: [en('e1')], perEngineer: 1, preScreen: pre });
+  check('preScreen で外した組の枠には別の案件が入る', ids(preFill).join() === 'ext_eng_e1_p2', JSON.stringify(preFill.stats));
+  const preNone = selectExternalPairs({ ...base, projects: [pj('p1'), pj('p2')], engineers: [en('e1')] });
+  check('preScreen を渡さなければ今までどおり（preScreened は空）', preNone.pairs.length === 2 && Object.keys(preNone.stats.preScreened).length === 0, JSON.stringify(preNone.stats));
   check('既定の上限は 16・60・7日', withEnv({ EXT_PER_RUN: undefined, EXT_DAILY_CAP: undefined, EXT_ENGINEER_LOOKBACK_DAYS: undefined }, () => extPerRun() === 16 && extDailyCap() === 60 && extEngineerLookbackDays() === 7));
 
   section('外部マッチ: 高単価×必須の弱い組（isHighRateWeakJudgment）');

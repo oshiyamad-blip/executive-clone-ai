@@ -729,7 +729,8 @@ if (phase === 'prompts') {
     }
   }
   let sheetPersonTitles: Array<{ person: string; title: string }> | undefined;
-  for (const sv of [has('ext_sheet.json') ? read<{ values?: string[][] }>('ext_sheet.json').values ?? [] : [], archive]) {
+  const sheet = has('ext_sheet.json') ? read<{ values?: string[][] }>('ext_sheet.json').values ?? [] : [];
+  for (const sv of [sheet, archive]) {
     const head = sv[0] ?? [];
     const ci = head.indexOf('要員');
     const ai = head.indexOf('要員の営業元メール');
@@ -739,7 +740,10 @@ if (phase === 'prompts') {
       sheetPersonTitles = [...(sheetPersonTitles ?? []), ...found];
     }
   }
-  const sel = selectExternalPairs({ projects: kept, engineers: engs, now, existingIds, judgedTitleKeys, sheetPersonTitles, addedToday, perRun: extPerRun(), dailyCap: extDailyCap(), mailTextOf: (e) => bodyOf.get(e.id) ?? '' });
+  // 判定後に必ず外す組はAIに読ませない（checks が空なので必須の△の数は ext_final で当てる）
+  const listed = [...extListedOf(sheet), ...extListedOf(archive)];
+  const preScreen = (engineer: Engineer, project: Project) => screenExtPair({ engineer, mailText: bodyOf.get(engineer.id) ?? '', project, checks: [], listed });
+  const sel = selectExternalPairs({ projects: kept, engineers: engs, now, existingIds, judgedTitleKeys, sheetPersonTitles, addedToday, perRun: extPerRun(), dailyCap: extDailyCap(), mailTextOf: (e) => bodyOf.get(e.id) ?? '', preScreen });
   const extDir = join(dir, 'ext');
   mkdirSync(extDir, { recursive: true });
   const pairs: Record<string, Array<{ projectId: string; title: string; user: string }>> = {};
