@@ -30,11 +30,14 @@ function better(a: number[], b: number[]): number {
 
 const placeKey = (r: ExtRow): string => cell(r, '勤務地').normalize('NFKC').replace(/\s/g, '').slice(0, 4);
 
+// 同じ案件が「の」の有無だけ違う名前で載ると別の案件と数えられ、上限をすり抜けるため
+const capTitleKey = (r: ExtRow): string => extTitleKey(cell(r, '案件名')).replace(/の/g, '');
+
 function sameProject(a: ExtRow, b: ExtRow): boolean {
   const pa = placeKey(a);
   const pb = placeKey(b);
   // 「ネットワークエンジニア募集」のような名前は別の案件にも付くので、勤務地が両方あって違えば別とみなす
-  return sameTitle(extTitleKey(cell(a, '案件名')), extTitleKey(cell(b, '案件名'))) && !(pa && pb && pa !== pb);
+  return sameTitle(capTitleKey(a), capTitleKey(b)) && !(pa && pb && pa !== pb);
 }
 
 // 上限を超えて外す行の番号（rows の添字）
