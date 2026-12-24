@@ -162,7 +162,7 @@ import { readRawAttachments, rawMimeOf, attachmentMaterial, pdfBufferToText, ATT
 import { bodyHeadShortPct, quoteMissingPct } from '../trial/bodyHeadGap.js';
 import { fixRunDir } from '../trial/bodyFix.js';
 import { windowsOf } from '../trial/windows.js';
-import { fixListRows, hourGroups, internalDateOfId, listQueryOf } from '../trial/listHours.js';
+import { fixListRows, hourGroups, internalDateOfId, knownIdsOf, listQueryOf } from '../trial/listHours.js';
 import { planLabelSheet, packLabelElements, exportCli } from './labelSheet.js';
 import { chunkRunDir } from '../trial/chunks.js';
 import { planWrites, packElements, joinSheetRows, sheetRowsOf, verifyWrites, EXT_VERIFY_SKIP } from '../trial/writePlan.js';
@@ -5799,21 +5799,29 @@ function trialWindowsChecks(): void {
   check('internalDateOfId: 16進IDを 20bit 右に寄せた ms', internalDateOfId(id) === Number(BigInt('0x' + id) >> 20n) && internalDateOfId(id) > 1.5e12 && internalDateOfId(id) < 2e12, show(internalDateOfId(id)));
   const busyNow = jst(6, 10) + 1800; // 火 10:30。0〜1 時間前は 09:30〜10:30
   const gb = hourGroups(busyNow - 5 * 3600, busyNow, busyNow);
-  check('hourGroups: 平日 10:30 から5時間前まで（検索の遅れ30分込みで6時間。08:00 以降の昼は1時間ずつ）', gb.hours.length === 6 && gb.groups.map((g) => g.length).join() === '1,1,1,3', show(gb.groups));
+  check('hourGroups: 平日 10:30 から5時間前まで（検索の遅れ30分・届く遅れ15分込みで6時間。08:00 以降の昼は1時間ずつ）', gb.hours.length === 6 && gb.groups.map((g) => g.length).join() === '1,1,1,3', show(gb.groups));
   const sunNow = jst(11, 3); // 日 03:00（JST）
   const q0 = listQueryOf(0);
   const q3 = listQueryOf(3);
   check('listQueryOf: 時間ごとの範囲に要員メールの件名の除外が付く（「要員」単独は除外しない）',
     q0.startsWith('label:SES newer_than:1h ') && q3.startsWith('label:SES newer_than:4h older_than:3h ') && q3.includes('-subject:"要員紹介"') && !/-subject:"?(要員|人材|技術者)"?( |$)/.test(q3), q3);
   const gs = hourGroups(sunNow - 14 * 3600, sunNow, sunNow);
-  check('hourGroups: 日曜の夜は6時間ずつ（14時間+遅れ30分 → 6+6+3）、先頭は 0 時間前', gs.hours.length === 15 && gs.groups.map((g) => g.length).join() === '6,6,3' && at2(gs.groups, 0)[0] === 0, show(gs.groups));
+  check('hourGroups: 日曜の夜は6時間ずつ（14時間+遅れ45分 → 6+6+3）、先頭は 0 時間前', gs.hours.length === 15 && gs.groups.map((g) => g.length).join() === '6,6,3' && at2(gs.groups, 0)[0] === 0, show(gs.groups));
   const nearHour = hourGroups(busyNow - 3588, busyNow, busyNow);
   check('hourGroups: start が1時間の少し手前なら、検索の遅れを見込んで 1〜2 時間前も覆う', nearHour.hours.join() === '0,1', show(nearHour.hours));
-  const recent = hourGroups(busyNow - 1200, busyNow, busyNow);
-  check('hourGroups: start が20分前なら遅れ30分を足しても 0 時間前だけ', recent.hours.join() === '0', show(recent.hours));
+  const recent = hourGroups(busyNow - 600, busyNow, busyNow);
+  check('hourGroups: start が10分前なら遅れの30分と15分を足しても 0 時間前だけ', recent.hours.join() === '0', show(recent.hours));
   const rowsIn = [`T1\tM1\t${5000}\tf\ts\t1`, `T1\tM2\t${9000}\tf\ts\t2`, `T2\tM3\t${1000}\tf\ts\t1`, `T3\tM4\t${99000}\tf\ts\t1`, ''];
   const fx = fixListRows(rowsIn, 3, 20);
   check('fixListRows: start 未満・end 超過を落とし、threadId の重複は internalDate が大きい行を残す', fx.read === 4 && fx.rows.length === 1 && fx.rows[0]?.includes('\tM2\t') === true && fx.dropped === 3 && fixListRows(rowsIn, 3).rows.length === 2, show(fx));
+  const lateRow = (thread: string, latest: string, sec: number): string => `${thread}\t${latest}\t${sec * 1000}\tf\ts\t1`;
+  const lateRows = [lateRow('L1', '', 9_950), lateRow('L2', 'M2', 9_950), lateRow('L3', 'M3b', 9_960), lateRow('L4', '', 9_000), lateRow('L5', '', 10_100), lateRow('L6', '', 10_300)];
+  const known = new Set(['L2', 'M2', 'L3', 'M3a', 'L5']);
+  const late = fixListRows(lateRows, 10_000, 10_200, known);
+  check('fixListRows: 前の回の一覧があれば、始まりの15分前までで前の回に無いメール（同じスレッドの新しい返信も）を拾う。15分より前・終わりより後は落とす',
+    late.rows.map((l) => l.split('\t')[0]).sort().join() === 'L1,L3,L5' && late.late === 2, show(late));
+  check('fixListRows: 前の回の一覧が無ければさかのぼらない', fixListRows(lateRows, 10_000, 10_200).rows.length === 1 && fixListRows(lateRows, 10_000, 10_200).late === 0);
+  check('knownIdsOf: 前の回のフォルダの指定が無い・一覧が無いときは undefined', knownIdsOf(undefined) === undefined && knownIdsOf('/nonexistent-run-dir') === undefined);
 }
 
 // Claude API の残高があるあいだは本番バッチ、尽きたら試運転に引き継ぐ担当の持ち合い（作り物のデータだけ）

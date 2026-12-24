@@ -50,14 +50,14 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
    区切りごとにサブエージェントへ一覧を頼む。
    - Gmail が不審な送信者（`SUSPICIOUS_SENDER`）として一覧から省いた件数は、一覧の担当に報告させ、実行ログの「エラー」の列に「不審な送信者として省かれた N 件」と残す。一覧は前の回と重なる1時間も読むので、N は今回の対象の時間（h）の分だけを数え、重なった時間の分は入れない（中身は読めない。安全のための仕組みなので、別の道具で取りに行かない）。
    - Gmail の検索が `after:`/`before:` の秒指定を受け付けず（0件）、`nextPageToken` も返さない（1回50スレッドまで）ときは、時間単位で一覧する。
-     `npm run --silent ses:trial:listhours -- plan <startEpochSec> <endEpochSec>` の出力 `{"hours":[0..H],"groups":[[..],..],"queries":[..]}` の区切り（group）ごとに一覧担当を1つ起動する（検索までの遅れを30分見込んで覆う）
+     `npm run --silent ses:trial:listhours -- plan <startEpochSec> <endEpochSec>` の出力 `{"hours":[0..H],"groups":[[..],..],"queries":[..]}` の区切り（group）ごとに一覧担当を1つ起動する（検索までの遅れを30分、届いたメールが検索に出るまでの遅れを15分見込んで覆う）
      （平日 08:00〜21:00 の時間は1時間ずつ、それ以外は6時間まで。毎分の上限があるので同時は4担当まで）。
      担当は時間 h ごとに `queries[h]`（`label:SES newer_than:{h+1}h older_than:{h}h` に、件名だけで明らかな要員メールの除外 `-subject:"要員紹介"` などを足したもの。h=0 は `newer_than:1h`。`listQueryOf`）を `THREAD_VIEW_MINIMAL`・`pageSize: 50` で呼ぶ。
      50件返ったら取りこぼしがあるので、まず送信元ドメインで分ける: その時間に多かった送信元ドメイン（上位）を `from:(<ドメイン> OR <ドメイン> …)` と `-from:(同じ並び)` に分けて呼び直す。
      それでも50件のものは、その時間のクエリを `has:attachment` と `-has:attachment` に分ける。`larger:`/`smaller:` のサイズ指定は結果が大きく重なり、きれいに分割できなかったので使わない。
      internalDate は最新メッセージIDから `Number(BigInt('0x'+id) >> 20n)`（ms）で出す。
      `Resource has been exhausted` が返ったら60秒待って同じ呼び出しをやり直す（3回まで）。それでも失敗したら、取れた分を書いたうえで取れなかった時間・条件を報告する。
-     行は `list/sNN.tsv` に書く（形式は上と同じ）。全担当が終わったら `npm run --silent ses:trial:listhours -- fix <RUN_DIR> <startEpochSec> [endEpochSec]` で範囲外を落として重複を除き、`list/w00.tsv` にまとめる
+     行は `list/sNN.tsv` に書く（形式は上と同じ）。全担当が終わったら `npm run --silent ses:trial:listhours -- fix <RUN_DIR> <startEpochSec> <endEpochSec> <前の回のRUN_DIR>` で範囲外を落として重複を除き、`list/w00.tsv` にまとめる（前の回のフォルダを渡すと、始まりの15分前までで前の回の一覧に無いメールも拾う。届いたメールは検索に出るまで数分遅れ、前の回の終わり際の分が漏れるため。拾った数は出力の `late`。前の回の一覧が無ければさかのぼらない）
      （標準出力は件数だけ `{"read":N,"kept":K,"dropped":D}`）。そのあとは同じくチャンク分けへ進む。
    Gmail の `search_threads` を `label:SES after:<始まり> before:<終わり>`（epoch秒）、`THREAD_VIEW_MINIMAL`、`pageSize: 50` で呼び、
    次のページが無くなるまで取り、各スレッドについて `スレッドID<TAB>最新メッセージID<TAB>internalDate<TAB>送信者<TAB>件名<TAB>メッセージ数` の行を `list/wNN.tsv` に書く
