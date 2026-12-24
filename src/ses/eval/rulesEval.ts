@@ -5745,6 +5745,10 @@ function bodyFixMessageChecks(): void {
       userLine([{ type: 'tool_result', tool_use_id: 'd', content: message('thC', '2000', bodyM) }]),
       userLine([{ type: 'tool_result', tool_use_id: 'e', content: message('thD', '5000', bodyM) }]),
       userLine([{ type: 'tool_result', tool_use_id: 'f', content: thread('thD', [{ d: '5000', b: bodyT }, { d: '5000', b: bodyT }]) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'g', content: JSON.stringify({ id: 'thE', messages: [{ id: 'm0', internalDate: '5000' }, { id: 'm1', internalDate: '6000' }] }) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'h', content: message('thE', '6000', bodyM) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'i', content: thread('thF', [{ d: '6000', b: 'https://example.com/a' }]) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'j', content: JSON.stringify({ id: 'msg_thF', threadId: 'thF', internalDate: '6000', plaintextBody: 'https://example.com/a', htmlBody: `<p>${'H'.repeat(300)}</p>` }) }]),
     ];
     writeFileSyncForEval(join(dir, 'sub', 'agent-y.jsonl'), lines.join('\n'));
     const rows = [
@@ -5752,6 +5756,8 @@ function bodyFixMessageChecks(): void {
       { threadId: 'thC', messageId: 'thC', kind: 'project', bodyHead: 'hand' },
       { threadId: 'thD', messageId: 'thD', kind: 'project', bodyHead: 'hand' },
       { threadId: 'thB', messageId: 'thB', kind: 'engineer', bodyHead: '', skippedBySubject: true },
+      { threadId: 'thE', messageId: 'thE', kind: 'project', bodyHead: '' },
+      { threadId: 'thF', messageId: 'thF', kind: 'project', bodyHead: '' },
     ];
     const outFile = join(dir, 'run', 'out', 'c00.jsonl');
     const original = `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
@@ -5760,12 +5766,14 @@ function bodyFixMessageChecks(): void {
     const res = fixRunDir(join(dir, 'run'), join(dir, 'sub'));
     console.log = origLog;
     const after = readFileSyncB(outFile, 'utf8').split('\n');
-    const [b, c, d] = [0, 1, 2].map((i) => JSON.parse(after[i] ?? '{}') as { bodyHead?: string });
+    const [b, c, d, e, f] = [0, 1, 2, 4, 5].map((i) => JSON.parse(after[i] ?? '{}') as { bodyHead?: string });
+    check('bodyFix: 本文を含まない形式の get_thread より、同じ時刻で本文のある get_message を使う', e.bodyHead === bodyM, show(e.bodyHead?.[0]));
+    check('bodyFix: get_message の htmlBody も読む（plain がリンクだけのとき）', f.bodyHead?.includes('H'.repeat(300)) === true, show(f.bodyHead?.slice(0, 5)));
     check('bodyFix: get_thread と get_message の両方があれば最新メッセージの internalDate が大きい方（get_message が新しければ get_message・get_thread が新しければ get_thread）',
       b.bodyHead === bodyM && c.bodyHead === bodyN, show([b.bodyHead?.[0], c.bodyHead?.[0]]));
     check('bodyFix: internalDate が同じなら messages が多い方（get_thread の2通）', d.bodyHead === bodyT, show(d.bodyHead?.[0]));
     check('bodyFix: skippedBySubject の行は差し替えず、replaced・notFound にも数えない（skippedBySubject の件数だけ）',
-      after[3] === JSON.stringify(rows[3]) && res.rows === 4 && res.replaced === 3 && res.notFound === 0 && res.skippedBySubject === 1, show(res));
+      after[3] === JSON.stringify(rows[3]) && res.rows === 6 && res.replaced === 5 && res.notFound === 0 && res.skippedBySubject === 1, show(res));
   } finally {
     console.log = origLog;
     rmSync(dir, { recursive: true, force: true });
