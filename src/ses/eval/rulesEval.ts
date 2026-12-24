@@ -7964,6 +7964,10 @@ function rowNoteChecks(): void {
   check('同じ優先度なら必須の△が少ない行を残す', over([row({ 判定の理由: '△ 必須: Java' }), row({ 判定の理由: '○ 必須: Java' }), row(A), row(A)]) === '0');
   check('営業が手を付けた行（提案済・メモあり）は外さず、枠を使う', over([row({ 対応状況: '提案済' }), row({ メモ: '確認中' }), row(A), row(A)]) === '3');
   check('見送りの行は数えない・勤務地が違えば別の案件・0なら上限なし', over([row({ 対応状況: '見送り' }), row({}), row({}), row({})]) === '' && over([row({ 勤務地: '大阪市' }), row({}), row({}), row({})]) === '' && over([row({}), row({}), row({}), row({})], 0) === '');
+  const withNo = { 案件名: '架空在庫システムの新規開発（Spring/SpringBoot）' };
+  const withoutNo = { 案件名: '架空在庫システム新規開発（Spring/SpringBoot）' };
+  check('「の」の有無だけ違う同じ勤務地の4人は1つの案件と数え、評価の低い1人を外す', over([row({ ...withNo, ...A }), row({ ...withoutNo, ...A }), row(withNo), row({ ...withoutNo, ...A })]) === '2');
+  check('「の」の有無だけ違っても勤務地が違えば別の案件で、誰も外さない', over([row({ ...withNo, 勤務地: '大阪市' }), row(withoutNo), row(withoutNo), row(withoutNo)]) === '');
   const tidy = planExtTidy([extHeaderRow(), ...['a', 'b', 'c', 'd'].map((k) => row({ No: '1', ID: `ext_eng_${k}_proj_x`, 追加日時: '2026/12/14 10:00' }))], '2026/12/14 12:00', 72);
   check('片付け: 上限を超えた行は「人数の上限」で控えへ移す', tidy.counts['人数の上限'] === 1 && tidy.archive[0]?.reason === '人数の上限' && tidy.kept === 3, JSON.stringify(tidy.counts));
 }
