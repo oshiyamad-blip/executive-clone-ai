@@ -89,22 +89,28 @@ function asSingleMessage(text: string): Thread | null {
     return null;
   }
   if (!v || typeof v !== 'object') return null;
-  const m = v as { threadId?: unknown; messages?: unknown; internalDate?: unknown; plaintextBody?: unknown };
+  const m = v as { threadId?: unknown; messages?: unknown; internalDate?: unknown; plaintextBody?: unknown; htmlBody?: unknown };
   if (typeof m.threadId !== 'string' || !m.threadId || m.messages !== undefined) return null;
-  return { id: m.threadId, messages: [{ internalDate: m.internalDate, plaintextBody: m.plaintextBody }] };
+  return { id: m.threadId, messages: [{ internalDate: m.internalDate, plaintextBody: m.plaintextBody, htmlBody: m.htmlBody }] };
 }
 
 const newestDate = (th: Thread): number => th.messages.reduce((mx, m) => (m && typeof m === 'object' ? Math.max(mx, dateOf(m)) : mx), -Infinity);
 
-// 候補どうしの比べ: 最新メッセージの internalDate が大きい方。同じなら messages が多い方
+// 本文として使えるか（空・リンクだけの短い本文は使わない）
+const hasBody = (body: string | null): boolean => !!body?.trim() && !(body.length < 200 && body.includes('http'));
+
+// 候補どうしの比べ: 最新メッセージの internalDate が大きい方。同じなら最新メッセージに本文がある方（本文を含まない形式で取った
+// スレッドが、あとから取った本文つきの1通に勝たないように）。それも同じなら messages が多い方
 function isBetter(cand: Thread, prev: Thread): boolean {
   const c = newestDate(cand);
   const p = newestDate(prev);
   if (c !== p) return c > p;
+  const candBody = hasBody(latestBody(cand));
+  if (candBody !== hasBody(latestBody(prev))) return candBody;
   return cand.messages.length > prev.messages.length;
 }
 
-// スレッドID → スレッド。同じスレッドが何度も出たら（get_thread・get_message）最新メッセージの internalDate が一番大きいもの、同じなら messages が多いもの
+// スレッドID → スレッド。同じスレッドが何度も出たら（get_thread・get_message）最新メッセージの internalDate が一番大きいもの、同じなら本文があるもの、messages が多いものの順
 export function collectThreads(transcriptDir: string): { threads: Map<string, Thread>; transcripts: number } {
   const threads = new Map<string, Thread>();
   const files = listJsonl(transcriptDir);
@@ -186,7 +192,7 @@ export function fixRunDir(runDir: string, transcriptDir: string): BodyFixResult 
         return line;
       }
       const body = (latestBody(th) ?? '').replace(/\r\n?/g, '\n');
-      if (!body.trim() || (body.length < 200 && body.includes('http'))) {
+      if (!hasBody(body)) {
         result.skippedLinkOnly++;
         return line;
       }
