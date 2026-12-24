@@ -331,6 +331,7 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 4. `PHASE=ext_final`: 入力は `ext_sheet.json`（`{"values": [[見出し…], …行]}`＝「外部マッチ」タブの今の値。タブが無い・空なら見出しだけとして扱う）。出力は `ext_writes.json`（`[{range, values}]`）と `ext_notify.json`。要約は judged・appended・A・B・dropped・hardDropped・highRateDropped。必須に○（経験あり）が1つも無い組（すべて△・年数不足）は載せない。`ext_final` は判定ファイルの欄の型（都道府県に配列・気になる点に文字列など）を集計の前に直し、直した件数を `normalized` に出す。
    - 案件単価（上限、無ければ下限）が要員の希望より `PROPER_HIGH_RATE_GAP_MAN`（既定15万円、0で無効）以上高いのに、必須に△（近い経験）か年数不足がある組は、自社要員の営業リストと同じ基準で載せない（`highRateDropped`）
    - 行を作る前に `src/ses/external/screen.ts` の絞り込みを上から順に当て、当たった組は載せない。数は要約の `screened`、組の一覧は `ext_screened.json`。単価不明のまま載せた数は `rateUnknown`
+   - 判定の結果に頼らない規則（必須の△の数以外）は `ext_prep` でも同じ関数で先に当て、AIに読ませない。数は `ext_prep` の要約の `preScreened`
    - 絞り込みを通った組は、今の行と合わせて同じ案件に `EXT_MAX_PER_PROJECT` 人まで載せる。載せなかった数は `overCap`（`ext_screened.json` の `projectCap`）、新しい人に押し出された今の行の数は `displaced`（次の回の `ext_tidy` が控えへ移す）
    - 単価の欄が無く文の中にだけ「目安60万」のように書かれた単価も読む（`src/ses/textRate.ts`。年収・総額・日額などは読まない）
    - `ext_notes.json`（`[{range, values}]`、件数は `notes`）: 面談の予定日が過ぎた今の行の「確認すること」（L列）。**`ext_writes.json` と一緒に書き、L列を読み戻して確かめる**

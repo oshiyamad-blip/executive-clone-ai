@@ -5,6 +5,7 @@ import { properHighRateGapMan } from '../config.js';
 import { primarySelectDetailed, comparePairs, isStartTooLate } from '../match.js';
 import { engineerBlocksResale, engineerDepth, engineerIsIndividual, projectAllowedDepth, projectAllowsOnlyEmployeeAtDepth1, projectBlocksResale } from './resale.js';
 import { externalHardMismatches, type HardRule } from './hardRules.js';
+import type { ExtScreenRule } from './screen.js';
 import type { Engineer, MatchPair, Project } from '../../types/index.js';
 
 export const extPairId = (engineerId: string, projectId: string): string => `ext_${engineerId}_${projectId}`;
@@ -46,6 +47,7 @@ export interface ExtSelectInput {
   perEngineer?: number;
   perProject?: number;
   mailTextOf?: (e: Engineer) => string; // 要員メールの本文（商流の照合用）
+  preScreen?: (e: Engineer, p: Project) => ExtScreenRule | null; // 当たった組はAIに読ませず、枠を別の組に回す
 }
 
 export interface ExtSelectStats {
@@ -60,6 +62,7 @@ export interface ExtSelectStats {
   judgedBefore: number; // 前の回までに判定した同じ要員×同じ案件名で外した組の数
   onSheetSamePerson: number; // シートにある同じ人（記号・イニシャルの揺れを含む）×同じ案件名で外した組の数
   samePersonInRun: number; // 同じ回の中で、同じ人×同じ案件名の組が複数あり1つだけ残して外した数
+  preScreened: Partial<Record<ExtScreenRule, number>>; // preScreen の規則ごとに外した組の数
   candidates: number;
   selected: number;
 }
@@ -123,6 +126,7 @@ export function selectExternalPairs(input: ExtSelectInput): { pairs: MatchPair[]
   let judgedBefore = 0;
   let onSheetSamePerson = 0;
   let samePersonInRun = 0;
+  const preScreened: Partial<Record<ExtScreenRule, number>> = {};
   const sheetPT = (input.sheetPersonTitles ?? []).filter((x) => x.person);
   const personOf = (e: Engineer): string => extPersonKey(e.displayName, e.agentEmail);
   const candidates = selection.pairs
@@ -152,6 +156,11 @@ export function selectExternalPairs(input: ExtSelectInput): { pairs: MatchPair[]
       const hits = externalHardMismatches(p.engineer, mailTextOf(p.engineer), p.project);
       for (const h of hits) hardExcluded[h.rule] += 1;
       return hits.length === 0;
+    })
+    .filter((p) => {
+      const rule = input.preScreen?.(p.engineer, p.project) ?? null;
+      if (rule) preScreened[rule] = (preScreened[rule] ?? 0) + 1;
+      return !rule;
     })
     .sort(comparePairs)
     .filter(
@@ -209,6 +218,7 @@ export function selectExternalPairs(input: ExtSelectInput): { pairs: MatchPair[]
       judgedBefore,
       onSheetSamePerson,
       samePersonInRun,
+      preScreened,
       candidates: candidates.length,
       selected: pairs.length,
     },
