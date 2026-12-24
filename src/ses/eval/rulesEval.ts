@@ -5831,14 +5831,18 @@ function trialWindowsChecks(): void {
   check('internalDateOfId: 16進IDを 20bit 右に寄せた ms', internalDateOfId(id) === Number(BigInt('0x' + id) >> 20n) && internalDateOfId(id) > 1.5e12 && internalDateOfId(id) < 2e12, show(internalDateOfId(id)));
   const busyNow = jst(6, 10) + 1800; // 火 10:30。0〜1 時間前は 09:30〜10:30
   const gb = hourGroups(busyNow - 5 * 3600, busyNow, busyNow);
-  check('hourGroups: 平日 10:30 から5時間前まで（08:00 以降の昼は1時間ずつ）', gb.hours.length === 5 && gb.groups.length >= 3 && at2(gb.groups, 0).length === 1 && at2(gb.groups, 1).length === 1, show(gb.groups));
+  check('hourGroups: 平日 10:30 から5時間前まで（検索の遅れ30分込みで6時間。08:00 以降の昼は1時間ずつ）', gb.hours.length === 6 && gb.groups.map((g) => g.length).join() === '1,1,1,3', show(gb.groups));
   const sunNow = jst(11, 3); // 日 03:00（JST）
   const q0 = listQueryOf(0);
   const q3 = listQueryOf(3);
   check('listQueryOf: 時間ごとの範囲に要員メールの件名の除外が付く（「要員」単独は除外しない）',
     q0.startsWith('label:SES newer_than:1h ') && q3.startsWith('label:SES newer_than:4h older_than:3h ') && q3.includes('-subject:"要員紹介"') && !/-subject:"?(要員|人材|技術者)"?( |$)/.test(q3), q3);
   const gs = hourGroups(sunNow - 14 * 3600, sunNow, sunNow);
-  check('hourGroups: 日曜の夜は6時間ずつ（14時間 → 6+6+2）、先頭は 0 時間前', gs.hours.length === 14 && gs.groups.map((g) => g.length).join() === '6,6,2' && at2(gs.groups, 0)[0] === 0, show(gs.groups));
+  check('hourGroups: 日曜の夜は6時間ずつ（14時間+遅れ30分 → 6+6+3）、先頭は 0 時間前', gs.hours.length === 15 && gs.groups.map((g) => g.length).join() === '6,6,3' && at2(gs.groups, 0)[0] === 0, show(gs.groups));
+  const nearHour = hourGroups(busyNow - 3588, busyNow, busyNow);
+  check('hourGroups: start が1時間の少し手前なら、検索の遅れを見込んで 1〜2 時間前も覆う', nearHour.hours.join() === '0,1', show(nearHour.hours));
+  const recent = hourGroups(busyNow - 1200, busyNow, busyNow);
+  check('hourGroups: start が20分前なら遅れ30分を足しても 0 時間前だけ', recent.hours.join() === '0', show(recent.hours));
   const rowsIn = [`T1\tM1\t${5000}\tf\ts\t1`, `T1\tM2\t${9000}\tf\ts\t2`, `T2\tM3\t${1000}\tf\ts\t1`, `T3\tM4\t${99000}\tf\ts\t1`, ''];
   const fx = fixListRows(rowsIn, 3, 20);
   check('fixListRows: start 未満・end 超過を落とし、threadId の重複は internalDate が大きい行を残す', fx.read === 4 && fx.rows.length === 1 && fx.rows[0]?.includes('\tM2\t') === true && fx.dropped === 3 && fixListRows(rowsIn, 3).rows.length === 2, show(fx));
