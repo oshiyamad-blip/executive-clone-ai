@@ -48,6 +48,7 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 1. **一覧**: 区切りは `npm run --silent ses:trial:windows -- <startEpochSec> <endEpochSec>` で作る（標準出力は `[[after,before],...]`）。
    平日（JST の月〜金）の 08:00〜21:00 は30分ごと、夜間・土日は続いている間を1つの区切りにまとめる（祝日は見ない）。夜間・休日の区切りは1担当でページを最後までたどる。
    区切りごとにサブエージェントへ一覧を頼む。
+   - Gmail が不審な送信者（`SUSPICIOUS_SENDER`）として一覧から省いた件数は、一覧の担当に報告させ、実行ログの「エラー」の列に「不審な送信者として省かれた N 件」と残す（中身は読めない。安全のための仕組みなので、別の道具で取りに行かない）。
    - Gmail の検索が `after:`/`before:` の秒指定を受け付けず（0件）、`nextPageToken` も返さない（1回50スレッドまで）ときは、時間単位で一覧する。
      `npm run --silent ses:trial:listhours -- plan <startEpochSec> <endEpochSec>` の出力 `{"hours":[0..H],"groups":[[..],..],"queries":[..]}` の区切り（group）ごとに一覧担当を1つ起動する
      （平日 08:00〜21:00 の時間は1時間ずつ、それ以外は6時間まで。毎分の上限があるので同時は4担当まで）。
