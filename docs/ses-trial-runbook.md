@@ -68,7 +68,7 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
    前の回（兄弟の `run_*`、または `CARRY_DIRS`）で1案件と抽出したメールと同じ送信者・同じ件名の再送（受信が新しく、遡り期間内）は抽出に回さず、前の行を写して `out/resent.jsonl` に書く
    （一覧・まとめの件名は、案件名が件名に含まれるときだけ。2案件以上のメールは対象外）。
    古い形の一覧（`スレッドID<TAB>スレッドID<TAB>internalDate<TAB>送信者`）も読める。標準出力は件数だけ（`threads`・`capped`（max で外した数）・`skippedBySubject`・`deferred`（keep で外した数）・`chunks`・`resent`（再送として使い回した数））
-3. **抽出**: チャンクごとにサブエージェントを起動する（下の「抽出の指示」をそのまま渡す）。結果は `out/cNN.jsonl`
+3. **抽出**: チャンクごとにサブエージェントを起動する（下の「抽出の指示」をそのまま渡す）。結果は `out/cNN.jsonl`。終わったら、`chunks/cNN` のスレッドIDと `out/cNN.jsonl` の threadId を突き合わせる。抜けや知らない ID（写し間違い）、`error` の行があれば、その行を消して、抜けた行だけのチャンクを1つ作って抽出し直す
    （チャンクごとに Agent を個別に同時起動する。1つのワークフローにまとめると同時に動く数が絞られ、約2倍の時間がかかる）
 4. すべてのチャンクで行数が入力（`chunks/cNN` の行数）と一致することを確かめる。足りないチャンクは同じ指示で再実行する
 5. 判定（`PHASE=prep`）の前に、本体が `npm run ses:trial:bodyfix -- <RUN_DIR> <transcriptDir>` を実行し、bodyHead を作業記録から差し替える。transcriptDir はこのセッションの transcript のディレクトリ（`~/.claude/projects/<プロジェクト>/<セッションID>/subagents`）。`get_thread` と `get_message` の結果の両方を読み、同じスレッドは最新メッセージの internalDate が大きい方（同じなら messages が多い方）を使う。`skippedBySubject: true` の行は差し替えない。標準出力は件数だけ（`rows`・`replaced`・`notFound`・`skippedLinkOnly`・`skippedBySubject`・`transcripts`）。元の out は `<RUN_DIR>/out_backup/` に残る
