@@ -7,7 +7,7 @@ import { requiredChecks } from '../proper/judge.js';
 import { extTitleKey } from './select.js';
 import type { ProperJudgment, Engineer, Project } from '../../types/index.js';
 
-export const EXT_SCREEN_RULES = ['rateGap', 'lecturer', 'gender', 'weakRequired', 'noBody', 'commute', 'duplicate'] as const;
+export const EXT_SCREEN_RULES = ['rateGap', 'lecturer', 'gender', 'weakRequired', 'noBody', 'noTerms', 'commute', 'duplicate'] as const;
 export type ExtScreenRule = (typeof EXT_SCREEN_RULES)[number];
 
 export interface ExtListed {
@@ -84,6 +84,20 @@ function bodyOf(detail: string | undefined): string {
   return (detail ?? '').replace(/^一覧のページ: .*(?:\n|$)/, '').trim();
 }
 
+const TERMS = /必須|必要|スキル|経験|要件|条件|歓迎|尚可|must/i;
+const plain = (s: string): string => s.normalize('NFKC').replace(/\s/g, '').toLowerCase();
+
+// 必須スキルも単価も書かれていない案件か。1行だけの広告では、抽出が案件名の語（「AWS」など）を必須として拾うため、
+// 案件名の語（と英数字だけの技術名）しか無く、本文の抜粋にも条件の記載が無いものは、必須なしとみなす
+export function lacksTerms(p: Pick<Project, 'title' | 'requiredSkills' | 'rateMax' | 'rateMin' | 'detail'>): boolean {
+  if (typeof (p.rateMax ?? p.rateMin) === 'number') return false;
+  if (p.requiredSkills.length === 0) return true;
+  const title = plain(p.title);
+  if (TERMS.test(plain(bodyOf(p.detail)).split(title).join(''))) return false;
+  const inTitle = p.requiredSkills.filter((k) => title.includes(plain(k)));
+  return inTitle.length > 0 && p.requiredSkills.every((k) => inTitle.includes(k) || /^[\x21-\x7e]+$/.test(plain(k)));
+}
+
 export function screenExtPair(x: ExtScreenInput): ExtScreenRule | null {
   const { engineer: e, project: p } = x;
   const rate = p.rateMax ?? p.rateMin;
@@ -96,6 +110,7 @@ export function screenExtPair(x: ExtScreenInput): ExtScreenRule | null {
   if (requiredChecks(x.checks).filter((k) => k.status === 'close').length > extMaxCloseRequired()) return 'weakRequired';
   // まとめメールは抜粋が取れないことがあるため、勤務地が読めていれば本文なしとみなさない
   if (!bodyOf(p.detail) && !p.location.trim()) return 'noBody';
+  if (lacksTerms(p)) return 'noTerms';
   const maxCommute = extMaxCommuteMin();
   const commute = maxCommute > 0 ? commuteDistanceOf(p, [e.nearestStation, e.residence]) : null;
   if (commute && Math.round(commute.minutes) > maxCommute) return 'commute';

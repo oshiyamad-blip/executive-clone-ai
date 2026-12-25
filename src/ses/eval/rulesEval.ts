@@ -7891,6 +7891,13 @@ function externalScreenChecks(): void {
   check('絞り込み: 必須の△は1つまで。尚可の△は数えない', run({ checks: [['必須', 'met'], ['必須', 'close'], ['尚可', 'close'], ['尚可', 'close']] }) === null && run({ checks: [['必須', 'close'], ['必須', 'close']] }) === 'weakRequired');
   check('絞り込み: 本文も勤務地も無い組だけ外す（一覧ページの行だけは本文なし）',
     run({ p: { detail: '', location: '' } }) === 'noBody' && run({ p: { detail: '一覧のページ: https://list.example/a\n', location: '' } }) === 'noBody' && run({ p: { detail: '' } }) === null && run({ p: { location: '' } }) === null);
+  const ad = { title: 'AWS・React経験者の架空PM募集', requiredSkills: ['AWS', 'React'], rateMax: null, detail: '' };
+  check('絞り込み: 必須スキルも単価も無い案件は外す（1行広告で案件名の語・英数字の技術名だけを必須に拾ったものも）',
+    run({ p: { requiredSkills: [], rateMax: null } }) === 'noTerms' && run({ p: ad }) === 'noTerms' && run({ p: { ...ad, requiredSkills: ['AWS', 'ABAP'] } }) === 'noTerms' &&
+    run({ p: { ...ad, detail: `・${ad.title}\nクラウドエンジニア / 東京都 / AWS` } }) === 'noTerms');
+  check('絞り込み: 必須スキルか単価のどちらかがあれば外さない（本文に条件の記載がある・案件名に無い必須がある）',
+    run({ p: { requiredSkills: [] } }) === null && run({ p: { ...ad, rateMax: 65 } }) === null && run({ p: { rateMax: null } }) === null &&
+    run({ p: { ...ad, detail: '必須：AWS、React' } }) === null && run({ p: { ...ad, requiredSkills: ['AWS', '基本設計'] } }) === null);
   const women = { p: { businessFlow: '必須：女性の方（性別指定）' } };
   check('絞り込み: 性別の指定と違えば外し、不明・両方の語があれば通す',
     run({ ...women, mailText: '30歳 男性' }) === 'gender' && run({ ...women, mailText: '30歳 女性' }) === null && run(women) === null && run({ ...women, mailText: '男性1名、女性1名' }) === null);
