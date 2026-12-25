@@ -873,16 +873,45 @@ export function parseRequirements(raw: string): SkillRequirement[] {
 // 文の中に現れる辞書の技術名（正規形）。案件名の中心の技術を知るのに使う（「某企業のPowerBI研修」→ Power BI）
 export function techNamesIn(text: string): string[] {
   // 「Java5年以上」は空白を消すと技術名の後ろに数字が続くため、後ろが年・月の数字なら区切りを入れる（java8・es2015 などの版番号は対象外）
-  const compactText = text.normalize('NFKC').toLowerCase().replace(/\s+/g, '').replace(/([a-z#+])(?=\d+(?:\.\d+)?(?:年|ヶ月|か月|ヵ月|カ月))/g, '$1 ');
+  const source = text.normalize('NFKC').toLowerCase();
+  const compactText = source.replace(/\s+/g, '').replace(/([a-z#+])(?=\d+(?:\.\d+)?(?:年|ヶ月|か月|ヵ月|カ月))/g, '$1 ');
   const out: string[] = [];
+  const missed: Array<{ alias: string; name: string }> = [];
   for (const [alias, name] of ALIAS) {
     if (CANONICAL.get(name.toLowerCase())?.category !== 'skill') continue;
     const a = alias.replace(/\s+/g, '');
     if (a.length < 2) continue;
     const re = /^[a-z0-9]/.test(a) ? new RegExp(`(?<![a-z0-9#+.&])${a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![a-z0-9#+&])`) : null;
     if (re ? re.test(compactText) : compactText.includes(a)) out.push(name);
+    else if (re && a.length >= 3 && compactText.includes(a)) missed.push({ alias: a, name });
   }
-  return uniqueCi(out);
+  return uniqueCi(missed.length > 0 ? [...out, ...spacedTechNames(source, missed)] : out);
+}
+
+// 空白だけで区切った技術名（「SAP ABAP」「Oracle Java」）は、空白を消した照合では前後の語とつながって読めない。
+// 元の空白の位置を語の区切りとして探し直す。長い名前の一部（React Native の React、Java Script の Java）は採らない。
+// 後ろが空白と数字の「Java 8」は、版番号の「Java8」と同じ扱いのままにする
+function spacedTechNames(source: string, missed: Array<{ alias: string; name: string }>): string[] {
+  const breaks = new Set<number>();
+  let compact = '';
+  for (const part of source.split(/\s+/)) {
+    if (compact && part) breaks.add(compact.length);
+    compact += part;
+  }
+  const spansOf = (a: string): Array<[number, number]> => {
+    const spans: Array<[number, number]> = [];
+    for (let i = compact.indexOf(a); i >= 0; i = compact.indexOf(a, i + 1)) {
+      const end = i + a.length;
+      const startOk = i === 0 || breaks.has(i) || !/[a-z0-9#+.&]/.test(compact[i - 1]);
+      const endOk = end === compact.length || !/[a-z0-9#+&]/.test(compact[end]) || (breaks.has(end) && !/\d/.test(compact[end]));
+      if (startOk && endOk) spans.push([i, end]);
+    }
+    return spans;
+  };
+  const hits = missed.map((m) => ({ ...m, spans: spansOf(m.alias) })).filter((m) => m.spans.length > 0);
+  if (hits.length === 0) return [];
+  const longer = [...ALIAS.keys()].map((k) => k.replace(/\s+/g, '')).filter((k) => hits.some((h) => k.length > h.alias.length && k.includes(h.alias))).flatMap(spansOf);
+  return hits.filter((h) => h.spans.some(([s, e]) => !longer.some(([ls, le]) => ls <= s && e <= le))).map((h) => h.name);
 }
 
 export function tokenizeSkill(raw: string): string[] {
