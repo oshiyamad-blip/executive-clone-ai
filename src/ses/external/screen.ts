@@ -3,6 +3,7 @@
 import { commuteDistanceOf } from '../commute.js';
 import { projectRequiredGender, type Gender } from '../gender.js';
 import { extDropLecturer, extMaxCloseRequired, extMaxCommuteMin, extMaxRateGapMan } from '../config.js';
+import { requiredChecks } from '../proper/judge.js';
 import { extTitleKey } from './select.js';
 import type { ProperJudgment, Engineer, Project } from '../../types/index.js';
 
@@ -92,7 +93,7 @@ export function screenExtPair(x: ExtScreenInput): ExtScreenRule | null {
   const required = projectRequiredGender(p);
   const gender = mailGender(x.mailText);
   if (required && gender && required !== gender) return 'gender';
-  if ((x.checks ?? []).filter((k) => k.kind === '必須' && k.status === 'close').length > extMaxCloseRequired()) return 'weakRequired';
+  if (requiredChecks(x.checks).filter((k) => k.status === 'close').length > extMaxCloseRequired()) return 'weakRequired';
   // まとめメールは抜粋が取れないことがあるため、勤務地が読めていれば本文なしとみなさない
   if (!bodyOf(p.detail) && !p.location.trim()) return 'noBody';
   const maxCommute = extMaxCommuteMin();

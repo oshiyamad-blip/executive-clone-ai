@@ -9,7 +9,7 @@ import { safeErr } from '../redact.js';
 import { ownPairsForJudge, auditPairsForJudge, signedMan, metroResidenceSkippedCount, startWaitSkippedCount } from '../ownMatch.js';
 import { getLlmUsageLog } from '../../llm/usage.js';
 import { usageCostJpy } from '../../llm/pricing.js';
-import { judgeProperPairs, cachedProjectIdsFor, pruneJudgeCache, properBudgetExhausted } from './judge.js';
+import { judgeProperPairs, requiredChecks, cachedProjectIdsFor, pruneJudgeCache, properBudgetExhausted } from './judge.js';
 import { startJudgeBudget } from '../match.js';
 import { pastRunDeadline } from '../schedule.js';
 import { techNamesIn } from '../skillDict.js';
@@ -80,7 +80,7 @@ export function applyJudgment(m: OwnMatch, j: ProperJudgment): OwnMatch | null {
   if (j.verdict !== 'recommend' && (m.rateGapMan ?? 0) >= LEVEL_GAP_MAN) return null;
   // 求める水準が高く経験の無い必須がある高単価の組は、候補に残したまま要確認（優先度C）にする（商流が浅い高単価の組は利益が大きいため外さない）
   const highGap = (m.rateGapMan ?? 0) >= HIGH_RATE_GAP_MAN;
-  const unmetRequired = (j.checks ?? []).filter((c) => c.kind === '必須' && c.status === 'unmet').map((c) => c.requirement);
+  const unmetRequired = requiredChecks(j.checks).filter((c) => c.status === 'unmet').map((c) => c.requirement);
   const overLevel = highGap && j.rateReason === 'high_level' && unmetRequired.length > 0;
   const notes = [
     ...(j.inexperiencedOk ? ['［確認］IT未経験（研修修了）・未経験可の案件。'] : []),
@@ -436,7 +436,7 @@ export function weakOnRequired(m: OwnMatch): boolean {
 // 必須の要件の照合結果の数（尚可は数えない）。照合結果の無い古い判定は「合っている点」「足りない点」の行から数える
 function requiredCounts(j: ProperJudgment): { met: number; close: number; unmet: number } {
   if (j.checks) {
-    const req = j.checks.filter((c) => c.kind === '必須');
+    const req = requiredChecks(j.checks);
     return {
       met: req.filter((c) => c.status === 'met').length,
       close: req.filter((c) => c.status === 'close').length,
