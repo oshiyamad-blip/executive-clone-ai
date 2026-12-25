@@ -121,7 +121,7 @@ import { requiredGenderOf } from '../gender.js';
 import { extListedOf, screenExtPair, type ExtScreenInput } from '../external/screen.js';
 import { FIND_HEADER, FIND_RESULT_HEADER, mismatchOf, nextSeen, parseFindRequests, personKeyOf, pickCandidates, resultRowsOf, scoreOf, splitSkills } from '../find/find.js';
 import { acceptsInexperienced } from '../inexperienced.js';
-import { judgeProperPairs, verifyJudgment, pitchWithVerifiedYears, isFragmentRequirement, norm as judgeNorm, evidenceMentionsTech, isTruncatedRequirement, isGenericRequirement, __setProperJudgeForTest, __setCachedProjectIdsForTest, judgeUserPrompt, judgeSystemFor, INEXPERIENCED_PARAGRAPH, type RawProperJudgment } from '../proper/judge.js';
+import { judgeProperPairs, verifyJudgment, pitchWithVerifiedYears, isFragmentRequirement, norm as judgeNorm, evidenceMentionsTech, isTruncatedRequirement, isGenericRequirement, isSoftSkillRequirement, __setProperJudgeForTest, __setCachedProjectIdsForTest, judgeUserPrompt, judgeSystemFor, INEXPERIENCED_PARAGRAPH, type RawProperJudgment } from '../proper/judge.js';
 import { buildProperCandidates, failGateTripped, selectPairsForJudge, dedupeProjects, applyJudgment, clearsBar, sameOpening, judgmentFit, weakOnRequired } from '../proper/index.js';
 import { skillOverlap, groupSimilarEngineers, adaptJudgment } from '../proper/group.js';
 import { planFanout } from '../trial/fanout.js';
@@ -132,7 +132,7 @@ import {
   EMPTY_PROJECT_LEVEL, type EngineerLevel, type ProjectLevel,
 } from '../level.js';
 import { parseRosterSummary, isItInexperienced, summaryLevel, rosterAvailableFrom, mergeLevels } from '../proper/roster.js';
-import { salesPriorityOf, salesNotesOf, salesRowOf, mergeSalesRows, summaryValues, staffListValues, staffFilterFormula, staffTabName, formatRequests, sideTabFormatRequests, planSalesUpdate, addedWithinHours, jstLabel, salesPriorityWithoutHighRateRule, isHighRateWeakRequired, isBasicDesignMissing, salesPriorityWithoutBasicDesignRule, salesPriorityWithoutHurdleRule, hurdleRulesOf, belowMinPriority, maxNoOf, expiredIdsOf, closedStateOf, similarClosedProject, hurdleResentProject, projectIdOf, expiredOverflow, SALES_EXPIRED_TAB, SALES_COLUMNS, markRequirementsInMail, EVIDENCE_SHOW_MAX, writeSalesList, salesHeaderDiff, SalesHeaderMismatchError, __setSalesSheetsApiForTest } from '../proper/salesList.js';
+import { salesPriorityOf, checkReasonLines, SALES_PRIORITIES, salesNotesOf, salesRowOf, mergeSalesRows, summaryValues, staffListValues, staffFilterFormula, staffTabName, formatRequests, sideTabFormatRequests, planSalesUpdate, addedWithinHours, jstLabel, salesPriorityWithoutHighRateRule, isHighRateWeakRequired, isBasicDesignMissing, salesPriorityWithoutBasicDesignRule, salesPriorityWithoutHurdleRule, hurdleRulesOf, belowMinPriority, maxNoOf, expiredIdsOf, closedStateOf, similarClosedProject, hurdleResentProject, projectIdOf, expiredOverflow, SALES_EXPIRED_TAB, SALES_COLUMNS, markRequirementsInMail, EVIDENCE_SHOW_MAX, writeSalesList, salesHeaderDiff, SalesHeaderMismatchError, __setSalesSheetsApiForTest } from '../proper/salesList.js';
 import { hasBasicDesignExperience, isOpsCenteredEngineer } from '../proper/basicDesign.js';
 import { mergeUnknownSkillTokens } from '../skillStats.js';
 import { resolveDateText, sanitizeIsoDate, resolveItemDate, jstDateOf } from '../dates.js';
@@ -4053,6 +4053,22 @@ async function properJudgeChecks(): Promise<void> {
   check('経歴に技術名の一部（Thymeleaf だけ）しか無い要件は unmet のまま', partial.checks?.[0]?.status === 'unmet', JSON.stringify(partial.checks?.[0]));
   const soft = verifyJudgment(springReq('コミュニケーション能力', 'unmet', '必須'), `${springProfile}\nコミュニケーション能力を活かしたチーム開発`, { requiredSkills: ['コミュニケーション能力'] });
   check('技術名を取り出せない要件（コミュニケーション能力）の unmet はそのまま', soft.checks?.[0]?.status === 'unmet', JSON.stringify(soft.checks?.[0]));
+  check('ソフトスキルの見分け: 人柄・姿勢・勤怠は対象、語学・リーダー経験・技術は対象外',
+    ['コミュニケーション能力', '報連相', '勤怠良好', '変化への柔軟な対応', 'ビジネスマナー', '主体性のある方', '新技術へのキャッチアップ意欲'].every(isSoftSkillRequirement) &&
+    !['英語コミュニケーション(TOEIC800相当)', 'リーダー経験・調整力', '強化学習(PPO)', 'Javaでの自走力', '運用保守', '関係者との調整経験'].some(isSoftSkillRequirement));
+  const softOnly = verifyJudgment(raw({ requirements: [
+    { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
+    { requirement: 'コミュニケーション能力', kind: '必須', quote: 'コミュニケーション能力', status: 'unmet', evidence: '', note: '記載なし' },
+    { requirement: '主体性', kind: '必須', status: 'met', evidence: '経歴に無い文', note: '' },
+  ] }), profile, { requiredSkills: ['Oracle', 'コミュニケーション能力', '主体性'] });
+  check('確かめられないソフトスキルは推奨を下げず、足りない点でなく確認事項に回す',
+    softOnly.verdict === 'recommend' && softOnly.gaps.length === 0 && softOnly.reviewNotes.length === 0 && softOnly.concerns.some((c) => c.includes('コミュニケーション能力、主体性は経歴では判断できない')), JSON.stringify(softOnly));
+  check('外部マッチ: ソフトスキルだけが確かめられない組は外れず、技術の必須が無い組は今までどおり外れる',
+    extPriorityOf(softOnly) === SALES_PRIORITIES.a &&
+    extPriorityOf({ ...softOnly, checks: [...(softOnly.checks ?? []), { kind: '必須', requirement: 'Java', quote: 'Java', status: 'unmet' }] }) === null);
+  check('判定の理由と案件詳細では、確かめられないソフトスキルに × でなく ※ を付ける',
+    checkReasonLines(softOnly.checks ?? []).includes('※ 必須 コミュニケーション能力 ― 経歴では判断できないため、面談などで確認') &&
+    markRequirementsInMail('■必須\n・コミュニケーション能力', softOnly.checks ?? []).includes('※ ・コミュニケーション能力'));
   const optRescued = verifyJudgment(raw({ requirements: [
     { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
     { requirement: 'Thymeleaf', kind: '尚可', status: 'unmet', evidence: '', note: '経歴に記載なし' },

@@ -1,4 +1,5 @@
 // 外部マッチ（試行）: 営業リストの別タブ「外部マッチ」の列・優先度・行の組み立て（純関数）。「全体」タブには混ぜない
+import { requiredChecks } from '../proper/judge.js';
 import { checkReasonLines, markRequirementsInMail, jstLabel, SALES_PRIORITIES } from '../proper/salesList.js';
 import { commuteNoteOf } from '../commute.js';
 import { interviewPassedNote, withRowNotes } from '../rowNotes.js';
@@ -25,7 +26,7 @@ export const EXT_LAST_COLUMN = extColumnLetter(EXT_HEADER.length - 1);
 // 優先度: 提案推奨で必須が全部「経験あり」→ A。条件付き、または提案推奨でも必須に近い経験・年数不足がある → B。見送り・経験の無い必須がある → 載せない
 export function extPriorityOf(j: Pick<ProperJudgment, 'verdict' | 'checks'>): string | null {
   if (j.verdict === 'reject') return null;
-  const required = (j.checks ?? []).filter((k) => k.kind === '必須');
+  const required = requiredChecks(j.checks);
   if (required.some((k) => k.status === 'unmet')) return null;
   // 外部要員は経歴が抜粋だけで、必須がすべて近い経験どまり（△・年数不足）の組は営業が出せない（試運転で人が見て外していた組）
   if (required.length > 0 && !required.some((k) => k.status === 'met' && typeof k.shortYears !== 'number')) return null;
@@ -47,7 +48,7 @@ export function extRowOf(x: ExtRowInput): Array<string | number> {
   const row: Array<string | number> = EXT_HEADER.map(() => '');
   const rate = p.rateMax ?? p.rateMin;
   const desired = e.desiredRate;
-  const gaps = (j.checks ?? []).filter((k) => k.kind === '必須' && k.status === 'close').map((k) => `近い経験のみ: ${k.requirement}`);
+  const gaps = requiredChecks(j.checks).filter((k) => k.status === 'close').map((k) => `近い経験のみ: ${k.requirement}`);
   const confirm = [
     ...gaps,
     ...j.concerns,

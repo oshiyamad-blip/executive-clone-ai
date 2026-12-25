@@ -188,6 +188,20 @@ export function isGenericRequirement(label: string): boolean {
   return n.length === 0 || GENERIC.has(n);
 }
 
+// 人柄・姿勢・勤怠などのソフトスキル。経歴には書かれないのが普通なので、確かめられなくても経験不足とはみなさず、面談などでの確認に回す。
+// 語学・リーダーやマネジメントの経験・技術名を含む要件は、経歴で判断できるので対象外
+const SOFT_SKILL = /コミュニケーション|コミュ力|報連相|報告[・、]?連絡|協調|チームワーク|主体[的性]|自主[的性]|自走|積極|責任感|前向き|意欲|熱意|やる気|向上心|好奇心|マナー|勤怠|健康|体調|安定(?:した)?(?:就業|稼働)|人柄|人物面|素直|真面目|誠実|柔軟|キャッチアップ|指示の?理解|抵抗(?:が|の)?(?:無|な)|明る[いく]|調整力|論理的思考/;
+const NOT_SOFT_SKILL = /英語|日本語|中国語|韓国語|語学|TOEIC|JLPT|N[1-3](?!\d)|リーダー|マネジメント|(?<![A-Za-z])(?:PM|PMO|PL|SL)(?![A-Za-z])|経験|実務|開発|設計|構築|運用|保守/i;
+export function isSoftSkillRequirement(label: string): boolean {
+  const text = label.normalize('NFKC');
+  return SOFT_SKILL.test(text) && !NOT_SOFT_SKILL.test(text) && techNamesIn(text).length === 0;
+}
+
+// 優先度・除外の判断に使う必須（確かめられなかったソフトスキルは除く）
+export function requiredChecks(checks: RequirementCheck[] | undefined): RequirementCheck[] {
+  return (checks ?? []).filter((k) => k.kind === '必須' && !k.soft);
+}
+
 // 抽出で途中が切れた必須（「開発プロセスの改善提案のご」）。原文を人が確かめる
 export function isTruncatedRequirement(label: string): boolean {
   const t = label.trim();
@@ -282,6 +296,7 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
   let metCount = 0;
   let unmetCount = 0;
   const checks: RequirementCheck[] = [];
+  const softNames: string[] = []; // 経歴からは確かめられなかった必須のソフトスキル
   const quotes = requirements.map((r) => norm(r.quote ?? r.requirement));
   for (const r of requirements) {
     const name = r.requirement.trim();
@@ -295,6 +310,7 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
     let ev = r.evidence.trim();
     let noteText = r.note.trim();
     let status = r.status;
+    const soft = !optional && isSoftSkillRequirement(name);
     // AIが「経験なし」とした要件でも、要件の技術名がすべて経歴にあれば近い経験に上げる（要件の技術名を取り出せない・一部しか無いものは変えない）
     if (status === 'unmet') {
       const held = profileLineHolding(labelTech, profile, hay);
@@ -307,7 +323,7 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
     const found = ev.length > 0 && norm(ev).length >= 4 && hay.includes(norm(ev));
     if (status !== 'unmet' && !found) {
       status = 'unmet';
-      unverified += 1;
+      if (!soft) unverified += 1;
     }
     if (status === 'met' && !evidenceMentionsTech(label, ev)) status = 'close';
     // 技術の要件に、技術の記載が1つも無い記載を「近い経験」の根拠にしない（「マニュアルの校正」で PHP を近いとしない）
@@ -345,9 +361,14 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
     checks.push({
       kind, requirement: name.replace(/^尚可[:：]\s*/, ''), quote: (r.quote ?? '').trim(), status,
       ...(shortYears !== null ? { shortYears } : {}),
+      ...(soft && status !== 'met' ? { soft: true } : {}),
       ...(keepEvidence ? { evidence: clip(ev) } : {}),
       ...(noteText ? { note: clip(noteText) } : {}),
     });
+    if (soft && status !== 'met') {
+      softNames.push(name);
+      continue;
+    }
     if (status === 'unmet') {
       if (!optional) unmetCount += 1;
       gaps.push(noteText ? `${label}（${noteText}）` : label);
@@ -363,6 +384,7 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
     met.push(`${label}${status === 'close' ? '（近い経験）' : ''} ← ${ev}`);
     if (status === 'close') gaps.push(shortYears !== null ? `${label}（経歴は約${shortYears.toFixed(1)}年）` : `${label}（近い経験のみ）`);
   }
+  if (softNames.length > 0) concerns.push(`${softNames.join('、')}は経歴では判断できないため、面談などで確認する`);
   if (weak > 0) concerns.push(`近い経験とされた${weak}件は根拠に技術の記載が無いため、満たさない扱いにしました`);
   if (unverified > 0) reviewNotes.push(`AIが根拠に挙げた記載のうち${unverified}件が経歴に見当たらないため、満たさない扱いにしました`);
   const truncated = project.requiredSkills.filter(isTruncatedRequirement);
@@ -631,5 +653,5 @@ export async function judgeProperPairs(
 export function isHighRateWeakJudgment(j: Pick<ProperJudgment, 'checks' | 'inexperiencedOk'> | undefined, rateGapMan: number | null | undefined, gapMan: number): boolean {
   if (gapMan <= 0 || rateGapMan === null || rateGapMan === undefined || rateGapMan < gapMan) return false;
   if (!j || j.inexperiencedOk) return false;
-  return (j.checks ?? []).some((k) => k.kind === '必須' && (k.status === 'close' || typeof k.shortYears === 'number'));
+  return requiredChecks(j.checks).some((k) => (k.status === 'close' || typeof k.shortYears === 'number'));
 }

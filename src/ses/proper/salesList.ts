@@ -15,7 +15,7 @@ import { GOOGLE_REQUEST_TIMEOUT_MS, withGoogleRetry, columnLetter, quoteTab } fr
 import { properBasicDesignStrict, properHighRateGapMan, properHurdleRules, properIdlePriority, properSalesSpreadsheetId, salesExpiredKeep, salesHurdleResendBlock, salesKeepHours, salesMinPriority } from '../config.js';
 import { sesMainAuth } from '../googleCreds.js';
 import { jstDateOf } from '../dates.js';
-import { norm, isHighRateWeakJudgment } from './judge.js';
+import { norm, isHighRateWeakJudgment, isSoftSkillRequirement, requiredChecks } from './judge.js';
 import { requiresBasicDesign } from './basicDesign.js';
 import { commuteNoteOf } from '../commute.js';
 import { normalizeSubject } from '../resend.js';
@@ -108,7 +108,7 @@ const SALES_REMOTE_LABEL: Record<Project['remote'], string> = { full: 'フル', 
 // 条件付きなのに経験の無い必須（unmet）がある組の、その要件名（見送りにはせず、優先度 C で主な候補と分ける）
 function unmetRequiredOf(c: ProperCandidate): string[] {
   if (c.judgment?.verdict !== 'conditional') return [];
-  return (c.judgment.checks ?? []).filter((k) => k.kind === '必須' && k.status === 'unmet').map((k) => k.requirement);
+  return requiredChecks(c.judgment.checks).filter((k) => k.status === 'unmet').map((k) => k.requirement);
 }
 
 // 必須の年数条件に経歴の年数が足りず close にした要件（AI判定の照合で付く）
@@ -137,11 +137,11 @@ const HURDLE_LEAD_WORDS = /一人称|リーダー|(?<![A-Za-z])(?:PL|SL)(?![A-Za
 export function hurdleRulesOf(c: ProperCandidate): string[] {
   const j = c.judgment;
   if (!properHurdleRules() || !j || j.inexperiencedOk) return [];
-  const required = (j.checks ?? []).filter((k) => k.kind === '必須');
+  const required = requiredChecks(j.checks);
   const requiredTexts = [...required.map((k) => k.requirement), ...(c.matchedSkills ?? []), ...(c.missingSkills ?? [])];
   const hits: string[] = [];
   if (c.engineerOpsCentered === true && [c.projectTitle, ...requiredTexts].some((t) => HURDLE_BUILD_WORDS.test(t ?? ''))) hits.push('運用中心の要員×構築・移行・設計の案件');
-  if (required.some((k) => k.status === 'unmet') || (j.concerns ?? []).some((t) => HURDLE_NOT_IN_CAREER.test(t))) hits.push('必須の経験が経歴に無い');
+  if (required.some((k) => k.status === 'unmet') || (j.concerns ?? []).some((t) => HURDLE_NOT_IN_CAREER.test(t) && !isSoftSkillRequirement(t))) hits.push('必須の経験が経歴に無い');
   if (required.some((k) => k.status !== 'met' && HURDLE_LEAD_WORDS.test(k.requirement))) hits.push('一人称・リーダーの必須が満たせていない');
   return hits;
 }
@@ -159,7 +159,7 @@ export function isIdleRateShortUpgrade(c: ProperCandidate, now = new Date()): bo
   if (c.rateGapMan === null || c.rateGapMan === undefined || c.rateGapMan >= 0) return false;
   const from = c.engineerAvailableFrom;
   if (!from || from > jstDateOf(now)) return false;
-  if ((c.judgment.checks ?? []).some((k) => k.kind === '必須' && (k.status === 'unmet' || k.status === 'close'))) return false;
+  if (requiredChecks(c.judgment.checks).some((k) => k.status === 'unmet' || k.status === 'close')) return false;
   return yearShortRequiredOf(c).length === 0;
 }
 
@@ -193,7 +193,7 @@ function priorityOf(c: ProperCandidate, rules: { highRate: boolean; basicDesign:
     if (isIdleRateShortUpgrade(c, now)) return SALES_PRIORITIES.a;
     if (c.judgment.verdict !== 'recommend' || !c.meetsRate) return SALES_PRIORITIES.b;
     // 必須に経験なしの要件があるのに「提案推奨」と見えるのを避け、B までに抑える
-    if ((c.judgment.checks ?? []).some((k) => k.kind === '必須' && k.status === 'unmet')) return SALES_PRIORITIES.b;
+    if (requiredChecks(c.judgment.checks).some((k) => k.status === 'unmet')) return SALES_PRIORITIES.b;
     // 必須の年数が足りない組は交渉が要るため、A にせず B までに抑える（下げるだけで上げない）
     return yearShortRequiredOf(c).length > 0 ? SALES_PRIORITIES.b : SALES_PRIORITIES.a;
   }
@@ -241,6 +241,8 @@ export function jstLabel(d: Date): string {
 }
 
 const CHECK_MARKS: Record<RequirementCheck['status'], string> = { met: '○', close: '△', unmet: '×' };
+// 経歴では判断できないソフトスキルは、経験なし（×）と見えないよう「※」にする
+const markOf = (k: RequirementCheck): string => (k.soft ? '※' : CHECK_MARKS[k.status]);
 const BULLET = /^\s*(?:[・\-*●○◯◎►▶>＞]|\d+[.．)）])/;
 // 改行の無い本文全体の1行に記号を付けても読めないため、この長さ（前後の空白を除く）を超える行には付けない
 export const MARK_LINE_MAX = 200;
@@ -277,12 +279,12 @@ export function markRequirementsInMail(detail: string, checks: RequirementCheck[
   const marked = lines.map((line, i) => {
     const cs = byLine.get(i);
     if (!cs) return line;
-    if (cs.length === 1) return `${CHECK_MARKS[cs[0].status]} ${line}`;
-    return `${line}　→ ${cs.map((c) => CHECK_MARKS[c.status]).join('')}`;
+    if (cs.length === 1) return `${markOf(cs[0])} ${line}`;
+    return `${line}　→ ${cs.map(markOf).join('')}`;
   });
   const head = [CHECK_LEGEND];
   if (unplaced.length > 0) {
-    head.push(...unplaced.map((c) => `${CHECK_MARKS[c.status]} ${c.kind}: ${c.requirement}`));
+    head.push(...unplaced.map((c) => `${markOf(c)} ${c.kind}: ${c.requirement}`));
   }
   return [...head, '', ...(detail.trim() ? marked : [])].join('\n').trimEnd();
 }
@@ -297,10 +299,11 @@ export function checkReasonLines(checks: RequirementCheck[]): string {
     .map((k) => {
       const ev = k.evidence ? `経歴「${clipEvidence(k.evidence)}」` : '';
       const why =
-        k.status === 'met' ? ev || '経験あり'
+        k.soft ? '経歴では判断できないため、面談などで確認'
+        : k.status === 'met' ? ev || '経験あり'
         : k.status === 'close' ? (typeof k.shortYears === 'number' ? `近い経験（経歴は約${k.shortYears.toFixed(1)}年）` : `近い経験${ev ? `（${ev}）` : ''}`)
         : k.note ? `経験なし（${k.note}）` : '経歴に記載なし';
-      return `${CHECK_MARKS[k.status]} ${k.kind} ${k.requirement} ― ${why}`;
+      return `${markOf(k)} ${k.kind} ${k.requirement} ― ${why}`;
     })
     .join('\n');
 }

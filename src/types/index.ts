@@ -491,6 +491,7 @@ export interface RequirementCheck {
   requirement: string;
   quote: string; // メール本文の記載（原文のまま。本文に無ければ空か抽出の表記）
   status: 'met' | 'close' | 'unmet';
+  soft?: boolean; // 人柄・姿勢などのソフトスキルで、経歴からは満たすと確かめられなかったもの（優先度や除外には使わず、確認事項に回す）
   shortYears?: number; // 必須の年数条件に経歴の年数が足りず close にしたときの、経歴側の年数
   evidence?: string; // met/close の根拠（経歴の文。経歴との照合を通ったものだけ）。営業リストの「判定の理由」用
   note?: string; // AIの補足（unmet の理由など）
