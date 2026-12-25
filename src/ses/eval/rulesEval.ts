@@ -35,7 +35,8 @@ import { looksLikeInjection, INJECTION_REVIEW_REASON, dataSafe } from '../inject
 import { usageCostUsd, usageCostJpy, estimateCallJpy, jpyPerUsd, cacheReadShare, uncachedModels } from '../../llm/pricing.js';
 import { supportsAdaptiveThinking, supportsEffort } from '../../llm/anthropic.js';
 import { recordLlmUsage, getLlmUsageLog } from '../../llm/usage.js';
-import { isModelUnavailableError, isCreditExhausted } from '../../llm/errors.js';
+import { isModelUnavailableError, isCreditExhausted, SubscriptionLimitError } from '../../llm/errors.js';
+import { claudeCodeJson, claudeCodeJsonWithDocuments, __resetClaudeCodeLimitForTest } from '../../llm/claudeCode.js';
 import { handoffEnabled, salesMinPriority } from '../config.js';
 import { parseHandoff, handoffRows, decideApiRun, formatJst, type HandoffState } from '../handoff.js';
 import { trialCheck, trialRows } from '../trial/handoff.js';
@@ -115,19 +116,24 @@ import { storableUnknownToken } from '../skillStats.js';
 import { LlmOutputError } from '../../llm/errors.js';
 import { mergeDraftColumns, isDraftStateActionable, DRAFT_STATE, type DraftColumns } from '../../database/mapping.js';
 import { evaluateOwnMatch, matchOwnEngineersToProjects, coversCoreTech, sharesTech, auditPairsForJudge, ownPairsForJudge, inexperiencedSkippedCount, metroResidenceSkippedCount, startWaitSkippedCount } from '../ownMatch.js';
-import { requiresMetroResidence } from '../residence.js';
+import { requiresKantoResidence, requiresMetroResidence } from '../residence.js';
+import { requiredGenderOf } from '../gender.js';
+import { extListedOf, screenExtPair, type ExtScreenInput } from '../external/screen.js';
+import { FIND_HEADER, FIND_RESULT_HEADER, mismatchOf, nextSeen, parseFindRequests, personKeyOf, pickCandidates, resultRowsOf, scoreOf, splitSkills } from '../find/find.js';
 import { acceptsInexperienced } from '../inexperienced.js';
-import { judgeProperPairs, verifyJudgment, pitchWithVerifiedYears, isFragmentRequirement, norm as judgeNorm, evidenceMentionsTech, isTruncatedRequirement, isGenericRequirement, __setProperJudgeForTest, __setCachedProjectIdsForTest, judgeUserPrompt, judgeSystemFor, INEXPERIENCED_PARAGRAPH, type RawProperJudgment } from '../proper/judge.js';
+import { judgeProperPairs, verifyJudgment, pitchWithVerifiedYears, isFragmentRequirement, norm as judgeNorm, evidenceMentionsTech, isTruncatedRequirement, isGenericRequirement, isSoftSkillRequirement, __setProperJudgeForTest, __setCachedProjectIdsForTest, judgeUserPrompt, judgeSystemFor, INEXPERIENCED_PARAGRAPH, type RawProperJudgment } from '../proper/judge.js';
 import { buildProperCandidates, failGateTripped, selectPairsForJudge, dedupeProjects, applyJudgment, clearsBar, sameOpening, judgmentFit, weakOnRequired } from '../proper/index.js';
 import { skillOverlap, groupSimilarEngineers, adaptJudgment } from '../proper/group.js';
 import { planFanout } from '../trial/fanout.js';
+import { normalizeExtJudgment } from '../external/judgmentShape.js';
 import { rosterProfileText, rosterEngineersFromValues, skillSheetTabOf } from '../proper/roster.js';
 import {
   parseYears, parsePhaseYears, parseSkillYears, parseRole, topPhaseOf, evaluateLevel, sanitizeProjectLevel, projectLevelJson, parseProjectLevelJson,
   EMPTY_PROJECT_LEVEL, type EngineerLevel, type ProjectLevel,
 } from '../level.js';
 import { parseRosterSummary, isItInexperienced, summaryLevel, rosterAvailableFrom, mergeLevels } from '../proper/roster.js';
-import { salesPriorityOf, salesNotesOf, salesRowOf, mergeSalesRows, summaryValues, staffListValues, staffFilterFormula, staffTabName, formatRequests, sideTabFormatRequests, planSalesUpdate, addedWithinHours, jstLabel, salesPriorityWithoutHighRateRule, isHighRateWeakRequired, belowMinPriority, maxNoOf, expiredIdsOf, closedStateOf, similarClosedProject, projectIdOf, expiredOverflow, SALES_EXPIRED_TAB, SALES_COLUMNS, markRequirementsInMail, EVIDENCE_SHOW_MAX, writeSalesList, salesHeaderDiff, SalesHeaderMismatchError, __setSalesSheetsApiForTest } from '../proper/salesList.js';
+import { salesPriorityOf, checkReasonLines, SALES_PRIORITIES, salesNotesOf, salesRowOf, mergeSalesRows, summaryValues, staffListValues, staffFilterFormula, staffTabName, formatRequests, sideTabFormatRequests, planSalesUpdate, addedWithinHours, jstLabel, salesPriorityWithoutHighRateRule, isHighRateWeakRequired, isBasicDesignMissing, salesPriorityWithoutBasicDesignRule, salesPriorityWithoutHurdleRule, hurdleRulesOf, belowMinPriority, maxNoOf, expiredIdsOf, closedStateOf, similarClosedProject, hurdleResentProject, projectIdOf, expiredOverflow, SALES_EXPIRED_TAB, SALES_COLUMNS, markRequirementsInMail, EVIDENCE_SHOW_MAX, writeSalesList, salesHeaderDiff, SalesHeaderMismatchError, __setSalesSheetsApiForTest } from '../proper/salesList.js';
+import { hasBasicDesignExperience, isOpsCenteredEngineer } from '../proper/basicDesign.js';
 import { mergeUnknownSkillTokens } from '../skillStats.js';
 import { resolveDateText, sanitizeIsoDate, resolveItemDate, jstDateOf } from '../dates.js';
 import {
@@ -146,7 +152,7 @@ import {
 import { freshnessOf, allocateWithCaps } from '../ranking.js';
 import { pickForExtraction, nextRunAt, startRunClock, stopRunClock } from '../schedule.js';
 import { shouldSendSummary } from '../notify.js';
-import { chooseMailBody, sheetLinksInHtml } from '../mail/htmlText.js';
+import { chooseMailBody, sheetLinksInHtml, listPageUrlOf, withListPageLine } from '../mail/htmlText.js';
 import { engineerBySubject, subjectPriority, classifyMailKind, splitByKind, engineersToKeep, isClosedNotice, mentionsTitle } from '../mailKind.js';
 import { flowConstraints, violatesHops } from '../constraints.js';
 import { marketLabelOf, primarySkillOf, regionOf, marketSummaryLines, recordMarketHighlights, resetMarketHighlights } from '../marketRate.js';
@@ -155,11 +161,12 @@ import { rowToProperEngineer, properLabelOf, PROPER_MASTER_COLUMNS } from '../pr
 import { readRawAttachments, rawMimeOf, attachmentMaterial, pdfBufferToText, ATTACH_TEXT_MAX } from '../trial/rawAttach.js';
 import { bodyHeadShortPct, quoteMissingPct } from '../trial/bodyHeadGap.js';
 import { fixRunDir } from '../trial/bodyFix.js';
+import { engineerSections } from '../external/engineerSection.js';
 import { windowsOf } from '../trial/windows.js';
-import { fixListRows, hourGroups, internalDateOfId, listQueryOf } from '../trial/listHours.js';
+import { fixListRows, hourGroups, internalDateOfId, knownIdsOf, listQueryOf } from '../trial/listHours.js';
 import { planLabelSheet, packLabelElements, exportCli } from './labelSheet.js';
 import { chunkRunDir } from '../trial/chunks.js';
-import { planWrites, packElements, joinSheetRows, sheetRowsOf, verifyWrites } from '../trial/writePlan.js';
+import { planWrites, packElements, joinSheetRows, sheetRowsOf, verifyWrites, EXT_VERIFY_SKIP } from '../trial/writePlan.js';
 import { contentKeyOf, indexJudgedByContent, splitReused, judgmentFor } from '../trial/reuse.js';
 import { mkdirSync as mkdirSyncBf, readdirSync as readdirSyncBf } from 'fs';
 import { buildProperProposalBody } from '../proper/proposal.js';
@@ -213,10 +220,12 @@ import { lastChanceBudgetJpy } from '../matchRun.js';
 import { carriedText, CARRIED_UNSAFE_TEXT, signUnnotified, verifiedUnnotified } from '../notify.js';
 import { SafeLogError } from '../redact.js';
 import { createReplyDraftForSender, draftRevocationReason, revokeReviewDrafts, readReviewMatches } from '../review.js';
-import { MAX_ATTACHMENT_CHARS, sourceBacked, profileSourceNumbers, projectExcerpt, EXTRACT_SCHEMA } from '../extract.js';
+import { MAX_ATTACHMENT_CHARS, sourceBacked, profileSourceNumbers, projectExcerpt, withDetail, EXTRACT_SCHEMA } from '../extract.js';
 import { buildReplyRef, FROM_PLACEHOLDER } from '../draft.js';
 import { mkdtempSync, writeFileSync as writeFileSyncForEval, rmSync, appendFileSync, readFileSync as readFileSyncB } from 'fs';
-import { outcomeOf, formatResult } from './labelsEval.js';
+import { outcomeOf, formatResult, commuteDistribution } from './labelsEval.js';
+import { findStation, locate, locatePair, distanceKm, stationPrefecture, stationTableSize } from '../station.js';
+import { commuteNoteOf, commuteDistanceOf } from '../commute.js';
 import { appendLabels, salesMemosOf, backupLineOf, parseBackup, compareBackup, BACKUP_HEADER, writeBackupFiles, readLabelStore, readFbExcludeIds, latestSales, salesKeyOf, prefilterRecall, isSalesPositive, engineerHashOf, type BackupRow, type LabelPair, type LabelSales } from './labels.js';
 import { tmpdir } from 'os';
 import { join, relative } from 'path';
@@ -227,7 +236,7 @@ import { GMAIL_AUTHSERV_IDS } from '../../collectors/email.js';
 import { normalizeAddressHeader } from '../mail/ownMail.js';
 import { linkOrContactLike } from '../injection.js';
 import { schemaMismatch } from '../../llm/schemaCheck.js';
-import { isInfraError, extractItems, __setExtractLlmForTest, __estimateExtractionJpyForTest, type RawExtraction } from '../extract.js';
+import { isInfraError, extractItems, __setExtractLlmForTest, __estimateExtractionJpyForTest, splitTextParts, attachmentTextParts, type RawExtraction } from '../extract.js';
 import { touchesGuards } from '../heal/repair.js';
 import { summaryText } from '../notify.js';
 import { proposalAvailableText } from '../proper/extractSkillSheet.js';
@@ -257,6 +266,19 @@ import type {
   MatchFeedback,
   MatchResult,
 } from '../../types/index.js';
+
+import { buildAgentIndex, fillAgent } from '../trial/fillAgent.js';
+import { isHighRateWeakJudgment } from '../proper/judge.js';
+import { hasResaleRestriction, projectAllowedDepth, engineerDepth, projectBlocksResale, projectIsDispatch, engineerBlocksResale, engineerIsIndividual, projectAllowsOnlyEmployeeAtDepth1 } from '../external/resale.js';
+import { selectExternalPairs, extPairId, extTitleKey, extPersonKey, samePersonKey } from '../external/select.js';
+import { externalHardMismatch, externalHardMismatches } from '../external/hardRules.js';
+import { extPriorityOf, extRowOf, nextExtRow, EXT_HEADER, EXT_LAST_COLUMN, extHeaderRow } from '../external/sheet.js';
+import { planExtTidy, archiveRowValues, nextExtNo, EXT_ARCHIVE_HEADER, EXT_ARCHIVE_TAB } from '../external/tidy.js';
+import { overCapRows } from '../external/cap.js';
+import { engineerMaxAttend, projectAttend, remoteMismatch } from '../remoteFit.js';
+import { interviewDateOf, interviewPassedNote, startMismatchNote, withRowNotes } from '../rowNotes.js';
+import { rateFromText } from '../textRate.js';
+import { extPerRun, extDailyCap, extEngineerLookbackDays, extKeepHours } from '../config.js';
 
 let passed = 0;
 let failed = 0;
@@ -480,6 +502,14 @@ function techNamesInChecks(): void {
   check('「Java5年以上」「Java 5年以上」で Java を読む', techNamesIn('Java5年以上').includes('Java') && techNamesIn('Java 5年以上').includes('Java'));
   check('「PHP3ヶ月」「Python1.5年」でも読む', techNamesIn('PHP3ヶ月').includes('PHP') && techNamesIn('Python1.5年').includes('Python'));
   check('版番号（後ろが年・月でない数字）は今までどおり一致しない', !techNamesIn('Java8').includes('Java') && !techNamesIn('Windows10').includes('Windows'));
+  const has = (text: string, name: string): boolean => techNamesIn(text).includes(name);
+  check('空白だけで区切った技術名を読む（SAP ABAP・Oracle Java・改行の並び）',
+    has('Java・SAP ABAPの両方に対応', 'ABAP') && has('Oracle Java', 'Java') && has('PHP Laravel\nMySQL', 'Laravel') && has('PHP Laravel\nMySQL', 'MySQL'));
+  check('長い名前の一部は読まない（React Native・Java Script・SQL Server）',
+    !has('React Native', 'React') && !has('Java Script', 'Java') && !has('SQL Server', 'SQL'));
+  check('長い名前と別に書かれていれば読む（React Native と React）', has('AWS React Native / Vue React TypeScript', 'React'));
+  check('空白のあとの版番号と、短い英単語（Go to）は今までどおり読まない', !has('Java 8', 'Java') && !has('Go to Market', 'Go'));
+  check('根拠の照合: 要件 ABAP に「SAP ABAP」の記載が当たる', evidenceMentionsTech('ABAP', 'Java・SAP ABAPの両方に対応可能'));
 }
 
 function impliesChecks(): void {
@@ -568,6 +598,43 @@ const engineer = (skills: string[], over: Partial<Engineer> = {}): Engineer => (
   agentCompany: 'B社', agentContact: '', agentEmail: 'b@b.example', sourceMailId: 'me', receivedAt: new Date(), status: 'available',
   ...over,
 });
+
+function memoChecks(): void {
+  section('スキル・アドレスの解釈の使い回し（結果は毎回同じで、書き換えに影響されない）');
+  const required = ['Java', 'テスト'];
+  const have = ['Spring Boot'];
+  const first = skillMatch(required, have)!;
+  const snapshot = show(first);
+  check('同じ配列で2回呼んでも同じ結果', show(skillMatch(required, have)) === snapshot, snapshot);
+  first.breakdown.missing.push('x');
+  first.breakdown.implied.length = 0;
+  first.breakdown.via.Java = 'x';
+  check('返した内訳を書き換えても次の結果は変わらない', show(skillMatch(required, have)) === snapshot);
+  required.push('Oracle');
+  check('必須の配列に足すと結果に反映する', same(skillMatch(required, have)!.breakdown.missing, ['Oracle']));
+  have[0] = 'Oracle';
+  const replaced = skillMatch(required, have)!;
+  check('要員の配列を置き換えると結果に反映する', same(replaced.breakdown.exact, ['Oracle']) && same(replaced.breakdown.missing, ['Java']) && same(replaced.breakdown.implied, ['テスト']), show(replaced));
+  const soft = assessSkills({ title: 'x', requiredSkills: ['Java'], preferredSkills: ['Java', 'テスト'] }, ['Java']);
+  check('要員側に記載の無い工程は尚可の一致数に数えない（1/2）', soft.preferred.matched === 1 && soft.preferred.total === 2, show(soft.preferred));
+
+  const equivHave = ['Laravel'];
+  const equivRequired = ['CakePHP'];
+  setSkillEquivalencesForTest([]);
+  const before = skillMatch(equivRequired, equivHave)!.rate;
+  setSkillEquivalencesForTest([{ a: 'CakePHP', b: 'Laravel', addedBy: 't', at: '' }]);
+  const added = skillMatch(equivRequired, equivHave)!.rate;
+  setSkillEquivalencesForTest([]);
+  const removed = skillMatch(equivRequired, equivHave)!.rate;
+  check('同義辞書を差し替えると同じ配列でも結果が変わる', before === 0 && added === 1 && removed === 0, show([before, added, removed]));
+
+  check('skillCategory は2回目も同じ（辞書に無い語は null）', [0, 1].every(() => skillCategory('詳細設計') === 'phase' && skillCategory('Redux') === null));
+  const header = '"山田 <x@other.example>" <A@Example.jp>';
+  check('addressOf は2回目も同じ', addressOf(header) === 'a@example.jp' && addressOf(header) === 'a@example.jp');
+  const list = parseAddressList(header);
+  list[0].address = 'x';
+  check('parseAddressList の戻りを書き換えても addressOf は変わらない', addressOf(header) === 'a@example.jp');
+}
 
 function assessmentChecks(): void {
   section('一致率の内訳（exact / implied / equiv / missing）と尚可の一致数');
@@ -2112,7 +2179,7 @@ function reviewRound3Checks(): void {
 const RULE_ENV_PREFIXES = [
   'SKILL_', 'MATCH_', 'MIN_GROSS_', 'MAX_CANDIDATES', 'MAX_PROJECTS_PER_ENGINEER', 'NEGOTIATION_', 'ENABLE_NEGOTIATION', 'HOURLY_',
   'SES_STALE_DAYS', 'SES_OWN_DOMAINS', 'ANTHROPIC_MODEL_', 'JPY_PER_USD', 'SES_PRICING_', 'SES_RETENTION_',
-  'SES_PAUSE_', 'SES_RESUME_', 'PROPER_GROUP_',
+  'SES_PAUSE_', 'SES_RESUME_', 'PROPER_GROUP_', 'EXT_',
 ];
 
 // ===== レビュー指摘（第4回）: 工程の範囲・略語・業種/役割の含意・選択肢・文面の表示名・判定の失敗の分類 等 =====
@@ -3037,6 +3104,29 @@ async function securityAuditRound3Checks(): Promise<void> {
     ]);
     injected = fromTrick.items.some((i) => i.kind === 'project' && i.project.injectionSuspected === true);
     check('差出人の表示名・添付のファイル名に書かれた指示も検知する', injected, show(fromTrick.items.map((i) => i.kind)));
+
+    // 長い添付は分けて読む: 先頭の回に加えて、続きの部を本文の先頭と一緒に別の回で抽出し、まとめる
+    const seenParts: string[] = [];
+    __setExtractLlmForTest(async (mail) => {
+      const name = mail.attachments[0]?.filename ?? '';
+      seenParts.push(name);
+      const k = /続き (\d+)/.exec(name)?.[1] ?? '0';
+      // 切れ目の行を読み直した続きの部は、前の部と同じ案件を返すことがある（案件名・単金・勤務地が同じなら1つにまとめる）
+      return { projects: [rawProject({ title: `架空の一覧案件${k}` }), ...(k === '0' ? [] : [rawProject({ title: '架空の一覧案件0' })])], engineers: [], injectionSuspected: false } as unknown as RawExtraction;
+    });
+    const longRow = '架空の案件行,Java,60万,東京\n';
+    const bigText = longRow.repeat(Math.ceil(100_000 / longRow.length));
+    const split = await extractItems([{ ...rawMail(), id: 'sesmail_bigattach', receivedAt: now, attachments: [{ filename: 'list.xlsx', mimeType: 'application/vnd.ms-excel', data: '', text: bigText }] }]);
+    const titles = split.items.flatMap((i) => (i.kind === 'project' ? [i.project.title] : []));
+    const ids = split.items.flatMap((i) => (i.kind === 'project' ? [i.project.id] : []));
+    check('長い添付（10万文字）は4万文字ずつ3回に分けて抽出し、続きの部の案件も入る（同じ案件は1つ・IDは重ならない）',
+      seenParts.length === 3 && seenParts[1] === 'list.xlsx（続き 1）' && seenParts[2] === 'list.xlsx（続き 2）' &&
+        titles.join(',') === '架空の一覧案件0,架空の一覧案件1,架空の一覧案件2' && new Set(ids).size === 3, show({ seenParts, titles }));
+    seenParts.length = 0;
+    process.env.SES_ATTACHMENT_MAX_PARTS = '1';
+    await extractItems([{ ...rawMail(), id: 'sesmail_bigattach1', receivedAt: now, attachments: [{ filename: 'list.xlsx', mimeType: 'application/vnd.ms-excel', data: '', text: bigText }] }]);
+    check('SES_ATTACHMENT_MAX_PARTS=1 なら今までどおり先頭の1回だけ', seenParts.length === 1, show(seenParts));
+    delete process.env.SES_ATTACHMENT_MAX_PARTS;
   } finally {
     __setExtractLlmForTest(null);
     delete process.env.SES_HEAL_ENABLED;
@@ -3660,6 +3750,34 @@ function mailBodyChecks(): void {
   const plain = '【案件名】：在庫管理改修\n【単価】：70万円/月\n【場所】：田町';
   check('ふつうの text/plain はそのまま使う', chooseMailBody(plain, html) === plain);
   const links = sheetLinksInHtml('<a href="https://docs.google.com/spreadsheets/d/AbC_123-x/edit?usp=sharing&amp;x=1">一覧はこちら</a>');
+  const listHtml = '<html><body><p>■案件名：架空の一覧案件A</p><p>■単価：60万円</p></body></html>';
+  const listPlain = 'HTMLメールが表示されない方はこちら https://list.example.com/view?id=1';
+  check('一覧ページのリンク: 本文がリンクだけで HTML に一覧があれば、その URL', listPageUrlOf(listPlain, listHtml) === 'https://list.example.com/view?id=1', listPageUrlOf(listPlain, listHtml));
+  check('一覧ページのリンク: 十分長い普通の text/plain（HTML を選ばない）や HTML が無いときは空',
+    listPageUrlOf('【案件名】：在庫管理改修\n【単価】：70万円/月\n【場所】：田町\nhttps://list.example.com/a', html) === '' && listPageUrlOf(listPlain, '') === '' && listPageUrlOf('', listHtml) === '');
+  check('一覧ページのリンク: 配信停止の URL は使わず次の URL を見る',
+    listPageUrlOf('表示されない方はこちら\n配信停止: https://list.example.com/unsubscribe?u=1\n一覧: https://list.example.com/view?id=2', listHtml) === 'https://list.example.com/view?id=2' &&
+      listPageUrlOf('表示されない方はこちら\n配信停止はこちら https://list.example.com/x', listHtml) === '');
+  check('一覧ページのリンク: 末尾の「）」「。」は URL に含めない',
+    listPageUrlOf('表示されない方はこちら（https://list.example.com/view?id=3）。', listHtml) === 'https://list.example.com/view?id=3' &&
+      listPageUrlOf('表示されない方は https://list.example.com/view?id=4。', listHtml) === 'https://list.example.com/view?id=4');
+  const baseProject = { id: 'p1' } as unknown as Project;
+  check('本番の抽出: listPageUrl のあるメールの案件詳細は「一覧のページ: URL」で始まる（詳細が空でも1行は入る）・URL が無ければ従来どおり',
+    withDetail(baseProject, '■案件名\n架空A', 'https://list.example.com/view?id=1').detail === '一覧のページ: https://list.example.com/view?id=1\n■案件名\n架空A' &&
+      withDetail(baseProject, '', 'https://list.example.com/view?id=1').detail === '一覧のページ: https://list.example.com/view?id=1\n' &&
+      withDetail(baseProject, '本文').detail === '本文' && withDetail(baseProject, '').detail === undefined);
+  check('試運転: 行に listPageUrl があれば案件詳細の先頭に入り、無ければ今までどおり', withListPageLine('本文', 'https://list.example.com/v') === '一覧のページ: https://list.example.com/v\n本文' && withListPageLine('本文', undefined) === '本文' && withListPageLine('本文', '') === '本文');
+  {
+    const base = { work: '保守', requirements: [{ requirement: 'Java', kind: '必須', quote: 'Java', status: 'met', evidence: 'Javaで開発', note: '' }], levelFit: '', preferenceFit: '', verdict: 'recommend', pitch: '', concerns: ['単価'], workPrefecture: '東京都', injectionSuspected: false };
+    const swapped = normalizeExtJudgment({ ...base, workPrefecture: ['年数不足', '単価'], concerns: '' } as unknown as RawProperJudgment);
+    check('外部判定の型直し: 都道府県に入った配列は気になる点へ戻り、気になる点の空文字は配列になる', swapped.fixed && swapped.judgment.workPrefecture === '' && swapped.judgment.concerns.join() === '年数不足,単価', show(swapped));
+    const clean = normalizeExtJudgment(base as unknown as RawProperJudgment);
+    check('外部判定の型直し: 正しい判定は変えず、直した数にも入れない', !clean.fixed && JSON.stringify(clean.judgment) === JSON.stringify(base), show(clean));
+    const shifted = normalizeExtJudgment({ ...base, verdict: '記載なし', pitch: 'conditional', concerns: '架空の提案文です。', workPrefecture: ['年数不足'], rateReason: '東京都' } as unknown as RawProperJudgment);
+    check('外部判定の型直し: verdict から1つずれた欄は元の位置へ戻る',
+      shifted.fixed && shifted.judgment.verdict === 'conditional' && shifted.judgment.pitch === '架空の提案文です。' && shifted.judgment.concerns.join() === '年数不足' && shifted.judgment.workPrefecture === '東京都', show(shifted));
+    check('外部判定の型直し: 不正な verdict は reject になる', normalizeExtJudgment({ ...base, verdict: 'maybe' } as unknown as RawProperJudgment).judgment.verdict === 'reject');
+  }
   check('シートのリンクは HTML のリンク先から拾う（表示テキストに URL が無くても）', links.length === 1 && links[0].startsWith('https://docs.google.com/spreadsheets/d/AbC_123-x/edit') && !links[0].includes('"'), links.join());
 }
 
@@ -3674,6 +3792,10 @@ function closedNoticeChecks(): void {
   check('「★1名参画決定★」「決定実績あり！」は募集中の案件', !n('★1名参画決定★ 追加でもう1名募集') && !n('決定実績あり！Java案件'));
   check('定型文「募集終了となった場合はご容赦ください」は終了連絡ではない', !n('【案件】Java改修', '※募集終了となった場合はご容赦ください。'));
   check('「スキル充足度（○△×）」は終了連絡ではない', !n('【案件】Java改修', 'スキル充足度（○△×）をご記入ください'));
+  check('件名の先頭が括弧でない「本件充足致しました。 【XX　案件情報】…」も終了連絡', n('本件充足致しました。 【XX　案件情報】急募！ 未経験者・若手可！ テスト要員1名募集！'));
+  check('本文「先日配信した、下記案件ですが充足致しました」は終了連絡', n('案件のご連絡', '先日配信した、下記案件ですが充足致しましたので、メール致します。沢山の応募頂き誠に有難うございました。'));
+  check('「1名充足しましたが追加で1名募集」「別途同条件で募集中」は終了連絡ではない', !n('案件のご連絡', '下記案件は1名充足しましたが、追加で1名募集しております') && !n('案件のご連絡', '下記案件は充足しましたが、別途同条件で募集中です。'));
+  check('通常の案件メール（スキル充足度の記入依頼）は終了連絡ではない', !n('【案件】Java改修', '下記案件のスキル充足度（○△×）をご記入ください'));
   check('件名の途中の【終了】は見ない（先頭のタグだけ）', !n('Java案件（前任者の契約【終了】に伴う募集）'));
   const notice = { subject: '【募集終了】在庫管理システム改修（Java）', body: '' };
   check('連絡に案件名が出てくれば、その案件を閉じる対象', mentionsTitle(notice, '在庫管理システム改修（Java）') && mentionsTitle(notice, '在庫管理システム 改修'));
@@ -3794,12 +3916,17 @@ function levelChecks(): void {
   check('条件の無い案件は ok', evaluateLevel(lvl({}), eng, 2.4).verdict === 'ok');
   const y5 = evaluateLevel(lvl({ skillYears: [{ skill: 'Java', years: 5 }] }), eng, 2.4);
   check('経験年数は足りなくても除外しない（Java 5年以上に 2.4年 → ok・年数交渉の注記）', y5.verdict === 'ok' && y5.yearGaps.length === 1 && y5.gapScore > 0 && y5.gapScore < 1, JSON.stringify(y5));
-  check('工程: 基本設計からは1段上で経験交渉、要件定義からは2段上で除外',
-    evaluateLevel(lvl({ topPhase: '基本設計' }), eng, 2.4).verdict === 'negotiate' && evaluateLevel(lvl({ topPhase: '要件定義' }), eng, 2.4).verdict === 'exclude');
+  withEnv({ PROPER_BASIC_DESIGN_STRICT: '0' }, () => {
+    check('工程: 基本設計からは1段上で経験交渉、要件定義からは2段上で除外（PROPER_BASIC_DESIGN_STRICT=0 の今までの動き）',
+      evaluateLevel(lvl({ topPhase: '基本設計' }), eng, 2.4).verdict === 'negotiate' && evaluateLevel(lvl({ topPhase: '要件定義' }), eng, 2.4).verdict === 'exclude');
+  });
   check('工程: 製造からの案件は ok（上流の経験があれば下流も担える）', evaluateLevel(lvl({ topPhase: '製造' }), eng, 2.4).verdict === 'ok');
   check('立場: SE は1段上で経験交渉、PL は2段上で除外', evaluateLevel(lvl({ role: 'SE' }), eng, 2.4).verdict === 'negotiate' && evaluateLevel(lvl({ role: 'PL' }), eng, 2.4).verdict === 'exclude');
   check('工程と立場の両方が1段ずつ足りなければ除外', evaluateLevel(lvl({ topPhase: '基本設計', role: 'SE' }), eng, 2.4).verdict === 'exclude');
-  check('年数の不足は工程の不足と重なっても除外の理由にしない', evaluateLevel(lvl({ skillYears: [{ skill: 'Java', years: 3 }], topPhase: '基本設計' }), eng, 2.4).verdict === 'negotiate');
+  withEnv({ PROPER_BASIC_DESIGN_STRICT: '0' }, () => {
+    check('年数の不足は工程の不足と重なっても除外の理由にしない', evaluateLevel(lvl({ skillYears: [{ skill: 'Java', years: 3 }], topPhase: '基本設計' }), eng, 2.4).verdict === 'negotiate');
+  });
+  basicDesignLevelChecks(eng, lvl);
   const noYears = evaluateLevel(lvl({ skillYears: [{ skill: 'Oracle', years: 2 }] }), eng, 5);
   check('技術ごとの年数が分からなければ確認事項（合計年数で足りる場合は落とさない）', noYears.verdict === 'ok' && noYears.unknowns.length === 1);
   check('合計年数が必要年数に届かなければ技術の年数も足りないとみなす（年数交渉）', evaluateLevel(lvl({ skillYears: [{ skill: 'Oracle', years: 5 }] }), eng, 2.4).yearGaps.length === 1);
@@ -3819,6 +3946,10 @@ function levelChecks(): void {
     minYearsBySkill: [{ skill: 'Java', years: 3 }, { skill: 'Spring', years: 7 }], minTotalYears: null, topPhase: '詳細設計', roleLevel: 'PG', juniorOk: false, selfDriven: true };
   const built = buildProject(raw, mail, 0, sourceNumbers('Java 3年以上 60万'));
   check('案件の年数は本文に現れる数値だけを通す（本文に無い7年は捨てる）', built.level?.skillYears.length === 1 && built.level.skillYears[0].years === 3 && built.level.topPhase === '詳細設計' && built.level.selfDriven, JSON.stringify(built.level));
+  const shifted = buildProject({ ...raw, minYearsBySkill: 'someone@example.com', requiredSkills: 'Java' } as unknown as typeof raw, mail, 0, null);
+  check('欄ずれ（配列でない値）でも案件を落とさず、年数・必須は空として扱う', (shifted.level?.skillYears.length ?? 0) === 0 && shifted.requiredSkills.length === 0, JSON.stringify(shifted.level));
+  const mixed = buildProject({ ...raw, minYearsBySkill: [{ skill: 'Java', years: 3 }, 'x@example.com', { skill: 'Go' }] as unknown as typeof raw.minYearsBySkill }, mail, 0, null);
+  check('年数の配列に混じった不正な要素だけを捨てる', mixed.level?.skillYears.length === 1 && mixed.level.skillYears[0].skill === 'Java', JSON.stringify(mixed.level));
 
   section('レベルの軸: 社員の照合への組み込み');
   const ownL = (over: Partial<OwnEngineer> = {}): OwnEngineer => ({
@@ -3840,6 +3971,12 @@ function levelChecks(): void {
   const STATIONS: Array<[string, string]> = [['東陽町', '東京都'], ['九段下 or 勝どき', '東京都'], ['溜池山王・国会議事堂前', '東京都'], ['浅草橋（基本出社）', '東京都'], ['天王町 / 保土ヶ谷', '神奈川県'], ['与野', '埼玉県'], ['大阪市中央区京橋', '大阪府']];
   const wrong = STATIONS.filter(([t, p]) => normalizePrefecture(t) !== p);
   check('オフィス街の駅名から都道府県を読む（市名が前にあればそちら）', wrong.length === 0, wrong.map(([t]) => `${t}→${normalizePrefecture(t)}`).join(' / '));
+  const STATIONS2: Array<[string, string]> = [['南郷18丁目駅', '北海道'], ['大通駅', '北海道'], ['八幡宿駅', '千葉県'], ['江北駅', '東京都'], ['片倉町駅', '神奈川県']];
+  const wrong2 = STATIONS2.filter(([t, p]) => normalizePrefecture(t) !== p);
+  check('札幌・千葉・東京北部・横浜の駅名だけの記載から都道府県を読む', wrong2.length === 0, wrong2.map(([t]) => `${t}→${normalizePrefecture(t)}`).join(' / '));
+  check('駅名の追加が紛らわしい地名を巻き込まない（みなと大通り・南郷町・川崎市麻生区・大船渡）',
+    normalizePrefecture('みなと大通り') === null && normalizePrefecture('南郷町') === null && normalizePrefecture('川崎市麻生区') === '神奈川県' && normalizePrefecture('大船渡') === null,
+    ['みなと大通り', '南郷町', '川崎市麻生区', '大船渡'].map((t) => `${t}→${normalizePrefecture(t)}`).join(' / '));
 
   section('要員リストの読み取り（サマリの■の欄・架空の値）');
   const summary = '■名　前：A.B\n■年　齢：26歳\n■所　属：弊社社員\n■最　寄：大宮駅（埼玉県）\n■単　価：52万円 ※ご相談可能です\n■スキル：Java、Spring Boot、PostgreSQL\n■経験年数：Java案件：2年3ヶ月（詳細設計〜テスト 2年）\n■備　考：PGとして参画';
@@ -3916,6 +4053,33 @@ async function properJudgeChecks(): Promise<void> {
   check('経歴に技術名の一部（Thymeleaf だけ）しか無い要件は unmet のまま', partial.checks?.[0]?.status === 'unmet', JSON.stringify(partial.checks?.[0]));
   const soft = verifyJudgment(springReq('コミュニケーション能力', 'unmet', '必須'), `${springProfile}\nコミュニケーション能力を活かしたチーム開発`, { requiredSkills: ['コミュニケーション能力'] });
   check('技術名を取り出せない要件（コミュニケーション能力）の unmet はそのまま', soft.checks?.[0]?.status === 'unmet', JSON.stringify(soft.checks?.[0]));
+  check('ソフトスキルの見分け: 人柄・姿勢・勤怠は対象、語学・リーダー経験・技術は対象外',
+    ['コミュニケーション能力', '報連相', '勤怠良好', '変化への柔軟な対応', 'ビジネスマナー', '主体性のある方', '新技術へのキャッチアップ意欲'].every(isSoftSkillRequirement) &&
+    !['英語コミュニケーション(TOEIC800相当)', 'リーダー経験・調整力', '強化学習(PPO)', 'Javaでの自走力', '運用保守', '関係者との調整経験', '結合試験を主体的に推進できること'].some(isSoftSkillRequirement));
+  const softOnly = verifyJudgment(raw({ requirements: [
+    { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
+    { requirement: 'コミュニケーション能力', kind: '必須', quote: 'コミュニケーション能力', status: 'unmet', evidence: '', note: '記載なし' },
+    { requirement: '主体性', kind: '必須', status: 'met', evidence: '経歴に無い文', note: '' },
+  ] }), profile, { requiredSkills: ['Oracle', 'コミュニケーション能力', '主体性'] });
+  check('確かめられないソフトスキルは推奨を下げず、足りない点でなく確認事項に回す',
+    softOnly.verdict === 'recommend' && softOnly.gaps.length === 0 && softOnly.reviewNotes.length === 0 && softOnly.concerns.some((c) => c.includes('コミュニケーション能力、主体性は経歴では判断できない')), JSON.stringify(softOnly));
+  const softDup = verifyJudgment(raw({ requirements: [
+    { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
+    { requirement: '主体性', kind: '必須', status: 'unmet', evidence: '', note: '' },
+  ], concerns: ['コミュニケーション・主体性の確認', '主体的に設計を進めた範囲の確認', '勤怠に不安があるとの記載を確認'] }), profile, { requiredSkills: ['Oracle', '主体性'] });
+  check('ソフトスキルの確認だけを書いた懸念は、機械が足す確認の行と重ねず、中身のある懸念は残す',
+    softDup.concerns.length === 3 && !softDup.concerns.includes('コミュニケーション・主体性の確認') && softDup.concerns[2].startsWith('主体性は経歴では判断できない'), JSON.stringify(softDup.concerns));
+  const softShort = verifyJudgment(raw({ requirements: [
+    { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
+    { requirement: '主体性', kind: '必須', quote: '主体性がある方', status: 'unmet', evidence: '', note: '' },
+  ] }), profile, { requiredSkills: ['Oracle', '主体性'] });
+  check('短いソフトスキルの語（主体性）は断片として捨てず、確認事項に回す', softShort.concerns.some((c) => c.startsWith('主体性は経歴では')), JSON.stringify(softShort.concerns));
+  check('外部マッチ: ソフトスキルだけが確かめられない組は外れず、技術の必須が無い組は今までどおり外れる',
+    extPriorityOf(softOnly) === SALES_PRIORITIES.a &&
+    extPriorityOf({ ...softOnly, checks: [...(softOnly.checks ?? []), { kind: '必須', requirement: 'Java', quote: 'Java', status: 'unmet' }] }) === null);
+  check('判定の理由と案件詳細では、確かめられないソフトスキルに × でなく ※ を付ける',
+    checkReasonLines(softOnly.checks ?? []).includes('※ 必須 コミュニケーション能力 ― 経歴では判断できないため、面談などで確認') &&
+    markRequirementsInMail('■必須\n・コミュニケーション能力', softOnly.checks ?? []).includes('※ ・コミュニケーション能力'));
   const optRescued = verifyJudgment(raw({ requirements: [
     { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
     { requirement: 'Thymeleaf', kind: '尚可', status: 'unmet', evidence: '', note: '経歴に記載なし' },
@@ -4018,6 +4182,10 @@ async function properJudgeChecks(): Promise<void> {
   const inj = verifyJudgment(raw({ injectionSuspected: true }), profile, { requiredSkills: ['Oracle'] });
   check('案件メールに指示らしき記載があれば人の確認に回す', inj.reviewNotes.some((n) => n.includes('AIへの指示')));
   check('本人の希望は懸念として残す', verifyJudgment(raw({ preferenceFit: '希望はDB運用保守で合う' }), profile, { requiredSkills: [] }).concerns.includes('本人の希望: 希望はDB運用保守で合う'));
+  const strConcerns = verifyJudgment(raw({ concerns: '現場が遠方' as unknown as string[] }), profile, { requiredSkills: [] });
+  check('懸念が文字列で返っても落ちず、1件の懸念として残す', strConcerns.concerns.includes('現場が遠方'));
+  const badShape = [7, undefined, null].map((v) => { try { return verifyJudgment(raw({ concerns: v as unknown as string[], requirements: v as unknown as RawProperJudgment['requirements'] }), profile, { requiredSkills: [] }); } catch { return null; } });
+  check('懸念・要件が配列でなくても落ちない', badShape.every((r) => r !== null && r.concerns.length === 0));
 
   // 必須の「N年以上」: 社員側の年数が足りなければ met → close（作り物の経歴）
   const yrsProfile = 'Java でのWeb開発（2年7か月）。実務経験3年。';
@@ -4143,6 +4311,11 @@ async function properJudgeChecks(): Promise<void> {
   check('凡例に理由の列の案内を添える', marked.split('\n')[0].includes('判定の理由'), marked.split('\n')[0]);
   check('照合結果が無ければ本文はそのまま', markRequirementsInMail(mail, []) === mail);
   check('本文が無くても要件の一覧は出す', markRequirementsInMail('', withOpt.checks ?? []).includes('○ 必須: Oracle'));
+  const longLine = `【必須スキル】Javaの経験${'あ'.repeat(250)}`;
+  const longMarked = markRequirementsInMail(longLine, [{ kind: '必須', requirement: 'Java', quote: 'Java', status: 'met' }]);
+  check('改行の無い長い1行には記号を付けず、要件は冒頭の一覧に回す', longMarked.split('\n').includes(longLine) && !longMarked.includes(`○ ${longLine}`) && longMarked.split('\n').includes('○ 必須: Java'), longMarked);
+  const shortMarked = markRequirementsInMail('【必須スキル】\n・Javaの経験', [{ kind: '必須', requirement: 'Java', quote: 'Java', status: 'met' }]);
+  check('短い箇条書きの行には従来どおり記号を付ける', shortMarked.includes('\n○ ・Javaの経験'), shortMarked);
 
   const summary = '■名　前：Y.Y\n■年　齢：24歳\n■性　別：男性\n■最　寄：新所沢駅（埼玉県）\n■単　価：50万円\n■備　考：希望はDB運用保守案件です。';
   const pt = rosterProfileText(summary, 'Oracle DB上でのデータ作成');
@@ -4888,12 +5061,20 @@ function salesListChecks(): void {
   check('優先度: 条件付きでも必須がすべて met/close（尚可だけ unmet）ならB・checks の無い古い判定もB',
     salesPriorityOf(withJ('conditional', [{ kind: '必須', requirement: 'Java', status: 'met' }, { kind: '必須', requirement: 'SQL', status: 'close' }, { kind: '尚可', requirement: 'AWS', status: 'unmet' }])).startsWith('B') &&
       salesPriorityOf(withJ('conditional')).startsWith('B'));
-  check('優先度: 推奨なら必須に unmet があってもCにせずB（単価を満たさなくてもB）',
-    salesPriorityOf(withJ('recommend', [unmetReq])).startsWith('B') && salesPriorityOf(withJ('recommend', [unmetReq], { meetsRate: false })).startsWith('B'));
+  check('優先度: 推奨でも必須に unmet があればC（「ハードルが高い」の規則②。単価を満たさなくてもC）',
+    salesPriorityOf(withJ('recommend', [unmetReq])).startsWith('C') && salesPriorityOf(withJ('recommend', [unmetReq], { meetsRate: false })).startsWith('C'));
+  withEnv({ PROPER_HURDLE_RULES: '0' }, () => {
+    check('優先度: PROPER_HURDLE_RULES=0 なら今までどおり推奨×必須 unmet はB（単価を満たさなくてもB）',
+      salesPriorityOf(withJ('recommend', [unmetReq])).startsWith('B') && salesPriorityOf(withJ('recommend', [unmetReq], { meetsRate: false })).startsWith('B'));
+  });
   check('優先度: 推奨・単価を満たし必須がすべて met/close ならA',
     salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'met' }, { kind: '必須', requirement: 'SQL', status: 'close' }])).startsWith('A'));
-  check('優先度: 推奨・単価を満たしても必須の1つが unmet ならB（他の必須が met でも）',
-    salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'met' }, unmetReq])).startsWith('B'));
+  check('優先度: 推奨・単価を満たしても必須の1つが unmet ならC（他の必須が met でも。規則②）',
+    salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'met' }, unmetReq])).startsWith('C'));
+  withEnv({ PROPER_HURDLE_RULES: 'false' }, () => {
+    check('優先度: PROPER_HURDLE_RULES=false なら必須の1つが unmet の推奨はB',
+      salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'met' }, unmetReq])).startsWith('B'));
+  });
   check('優先度: 推奨で必須 unmet があっても needsReview ならC',
     salesPriorityOf(withJ('recommend', [unmetReq], { needsReview: true })).startsWith('C'));
   check('優先度: 尚可の unmet は関係せずA',
@@ -4907,6 +5088,38 @@ function salesListChecks(): void {
   check('優先度: 年数不足が尚可だけならA・年数不足の無い推奨もA',
     salesPriorityOf(withJ('recommend', [{ ...shortY, kind: '尚可' }])).startsWith('A') &&
       salesPriorityOf(withJ('recommend', [{ kind: '必須', requirement: 'Java', status: 'close' }])).startsWith('A'));
+  // 待機中（稼働可能日が今日以前）の要員は、推奨・必須すべて○で単価だけ許容幅内で足りない組を A にする
+  const idleNow = new Date('2026-11-20T03:00:00Z');
+  const metJava = [{ kind: '必須' as const, requirement: 'Java', status: 'met' as const }];
+  const idleCand = (over: Record<string, unknown> = {}, verdict: 'recommend' | 'conditional' = 'recommend', checks: Parameters<typeof jd>[1] = metJava) =>
+    withJ(verdict, checks, { meetsRate: false, rateGapMan: -3, engineerAvailableFrom: '2026-11-01', ...over });
+  const idleRow = salesRowOf(idleCand(), undefined, idleNow);
+  check('優先度: 待機中・推奨・必須すべて○・単価が許容幅内で不足ならA・確認事項に待機中の注記',
+    salesPriorityOf(idleCand(), idleNow).startsWith('A') && String(idleRow[col('優先度')]).startsWith('A') &&
+      String(idleRow[col('確認事項')]).includes('待機中のため、単価が3万円足りなくても A（本人の了承が前提）'));
+  check('優先度: 稼働可能日が今日（JST）ならA・明日以降・不明なら待機中とみなさずB（注記も出さない）',
+    salesPriorityOf(idleCand({ engineerAvailableFrom: '2026-11-20' }), idleNow).startsWith('A') &&
+      salesPriorityOf(idleCand({ engineerAvailableFrom: '2026-11-21' }), idleNow).startsWith('B') &&
+      salesPriorityOf(idleCand({ engineerAvailableFrom: null }), idleNow).startsWith('B') &&
+      salesPriorityOf(idleCand({ engineerAvailableFrom: undefined }), idleNow).startsWith('B') &&
+      !String(salesRowOf(idleCand({ engineerAvailableFrom: '2026-11-21' }), undefined, idleNow)[col('確認事項')]).includes('待機中のため'));
+  check('優先度: 待機中でも必須に近い経験（△）・必須の年数不足・条件付き判定ならB',
+    salesPriorityOf(idleCand({}, 'recommend', [...metJava, { kind: '必須', requirement: 'SQL', status: 'close' }]), idleNow).startsWith('B') &&
+      salesPriorityOf(idleCand({}, 'recommend', [shortY]), idleNow).startsWith('B') &&
+      salesPriorityOf(idleCand({}, 'conditional'), idleNow).startsWith('B'));
+  check('優先度: 待機中でも needsReview はC・reference はD（先に効く）。単価を満たす組に注記は付けない',
+    salesPriorityOf(idleCand({ needsReview: true }), idleNow).startsWith('C') && salesPriorityOf(idleCand({ reference: true }), idleNow).startsWith('D') &&
+      !String(salesRowOf(withJ('recommend', metJava, { engineerAvailableFrom: '2026-11-01' }), undefined, idleNow)[col('確認事項')]).includes('待機中のため'));
+  const savedIdle = process.env.PROPER_IDLE_PRIORITY;
+  try {
+    process.env.PROPER_IDLE_PRIORITY = 'false';
+    const off = salesPriorityOf(idleCand(), idleNow).startsWith('B') && !String(salesRowOf(idleCand(), undefined, idleNow)[col('確認事項')]).includes('待機中のため');
+    process.env.PROPER_IDLE_PRIORITY = '0';
+    check('優先度: PROPER_IDLE_PRIORITY が false / 0 なら待機中でもB', off && salesPriorityOf(idleCand(), idleNow).startsWith('B'));
+  } finally {
+    if (savedIdle === undefined) delete process.env.PROPER_IDLE_PRIORITY;
+    else process.env.PROPER_IDLE_PRIORITY = savedIdle;
+  }
   const humanCols = SALES_COLUMNS.flatMap((c, i) => (c.human ? [i] : []));
   check('人の入力の列は続いている（行の書き直しはその両側だけを書く）', humanCols.every((c, k) => k === 0 || c === humanCols[k - 1] + 1));
   const prot = formatRequests(7, 0, true).filter((r) => r.addProtectedRange);
@@ -5185,6 +5398,19 @@ async function salesListRound2Checks(): Promise<void> {
   const two = planSalesUpdate([newOne], [header, prevMailRow('ownmatch_a_sesmail_x1'), prevMailRow('ownmatch_a_sesmail_x2')], () => false, (id) => id, new Set(), { addedAt: stamp });
   check('ID の付け替え: 同じメールの既存の行が2つ以上なら付け替えない（新しい行は足し、既存の行は入力があれば残す）',
     two !== null && two.rekeyed === 0 && two.appends.length === 1 && two.rows.filter((r) => r[col('メモ')] === '先方に連絡済').length === 2);
+  // 営業元（U〜W）: 新しいメールで取り出せず空になっても、行に入っていた値は消さない（新しい値が入っていればそちらを使う）
+  const keepId = 'ownmatch_a_proj_keep1';
+  const prevKeep = asSheet(candOf(keepId, '案件名です', '件名です'), { ID: keepId, No: '7', 追加日時: earlier });
+  const emptyAgent = { ...proj(at, '件名です'), agentCompany: '', agentContact: '', agentEmail: '' } as Project;
+  const keepPlan = planSalesUpdate([salesRowOf({ ...base, id: keepId, projectId: 'proj_keep1', projectTitle: '案件名です' }, emptyAgent)], [header, prevKeep], () => false, (id) => id, new Set(), { addedAt: stamp });
+  const keepVals = keepPlan?.updates[0]?.values;
+  check('営業元の引き継ぎ: 更新で営業元会社・担当者・メールが空なら、既存の行の値を残す',
+    !!keepVals && keepVals[col('営業元会社')] === 'S社' && keepVals[col('営業元担当者')] === '山田' && keepVals[col('営業元メール')] === 'sales@partner.example', JSON.stringify(keepVals?.slice(col('営業元会社'), col('営業元メール') + 1)));
+  const newAgent = { ...proj(at, '件名です'), agentCompany: '新社', agentContact: '', agentEmail: 'new@partner.example' } as Project;
+  const winPlan = planSalesUpdate([salesRowOf({ ...base, id: keepId, projectId: 'proj_keep1', projectTitle: '案件名です' }, newAgent)], [header, prevKeep], () => false, (id) => id, new Set(), { addedAt: stamp });
+  const winVals = winPlan?.updates[0]?.values;
+  check('営業元の引き継ぎ: 新しい値が空でない列はそちらが勝ち、空の列だけ既存の値で埋める',
+    !!winVals && winVals[col('営業元会社')] === '新社' && winVals[col('営業元担当者')] === '山田' && winVals[col('営業元メール')] === 'new@partner.example');
   const late = planSalesUpdate([candOf('ownmatch_a_proj_prod1', '本番での案件名の表記です', 'Java案件のご紹介', new Date(at.getTime() + 40 * 60 * 1000))], [header, prevMailRow('ownmatch_a_sesmail_x1')], () => false, (id) => id, new Set(), { addedAt: stamp });
   const otherEmail = planSalesUpdate([candOf('ownmatch_a_proj_prod1', '本番での案件名の表記です', 'Java案件のご紹介', at, 'other@partner.example')], [header, prevMailRow('ownmatch_a_sesmail_x1')], () => false, (id) => id, new Set(), { addedAt: stamp });
   check('ID の付け替え: 受信が30分を超えて違う・営業元メールが違う行は同じ行とみなさない',
@@ -5225,6 +5451,28 @@ async function salesListRound2Checks(): Promise<void> {
   const simPlan = planSalesUpdate([reSent, unrelated], [header], () => false, (id) => id, simSt.ids, { closedSimilar: simSt.similar, addedAt: stamp });
   check('クローズ済みの照合（案件名が似ている再送）: 似た案件名の候補は足さず、別の案件は足す',
     simSt.similar.length === 1 && simPlan !== null && simPlan.appends.length === 1 && simPlan.appends[0][col('ID')] === 'ownmatch_a_proj_s3');
+
+  // 「ハードルが高い」で見送った案件が別の営業元から再送されたとき戻さない
+  const hPlace = '中央町（常駐・テレワーク不可）';
+  const hReq = 'VBA、単体テストのケース作成(観点の網羅)';
+  const hClosed = (over: Partial<{ engineer: string; reason: string; place: string; required: string }> = {}) => [{ engineer: 'A.A', agency: 'テスト商事', title: '元の案件名の募集です', reason: 'ハードルが高い（スキル・経験不足）', place: hPlace, required: hReq, ...over }];
+  const hit = (over: Parameters<typeof hClosed>[0] = {}, engineer = 'A.A', place = '中央町（常駐）', required = hReq) => hurdleResentProject(engineer, place, required, hClosed(over));
+  check('ハードル再送: 同じ要員・場所の語・必須スキルなら営業元会社・案件名が違っても戻さない', hit());
+  check('ハードル再送: 見送り理由が違う・要員が違う・場所が違う・必須が違う／空なら戻す',
+    !hit({ reason: '勤務地・通勤' }) && !hit({}, 'B.B') && !hit({}, 'A.A', '北町（常駐）') && !hit({}, 'A.A', '中央町（常駐）', 'Java、Spring Boot') && !hit({}, 'A.A', '中央町（常駐）', '') && !hit({ place: '' }) && !hit({ required: '' }));
+  const hHeader = SALES_COLUMNS.map((c) => c.name);
+  const hClosedRow = asSheet(candOf('ownmatch_a_sesmail_h1', '元の案件名の募集です', '案件のご紹介'), { 対応状況: '見送り', 見送り理由: 'ハードルが高い（スキル・経験不足）', 営業元会社: 'テスト商事', 勤務地: hPlace, 必須スキル: hReq });
+  const hSt = closedStateOf([hHeader, hClosedRow]);
+  const hNext = asSheet(candOf('ownmatch_a_proj_h2', '全く違う名前の募集', '別の営業元の案件', new Date(at.getTime() + 3 * 24 * 60 * 60 * 1000)), { 営業元会社: 'サンプル物産', 勤務地: '中央町（常駐）', 必須スキル: hReq }) as unknown as ReturnType<typeof candOf>;
+  const hPlan = () => planSalesUpdate([hNext], [header], () => false, (id) => id, hSt.ids, { closedSimilar: hSt.similar, addedAt: stamp });
+  const hOn = hPlan();
+  const hPrev = process.env.SALES_HURDLE_RESEND_BLOCK;
+  process.env.SALES_HURDLE_RESEND_BLOCK = '0';
+  const hOff = hPlan();
+  if (hPrev === undefined) delete process.env.SALES_HURDLE_RESEND_BLOCK;
+  else process.env.SALES_HURDLE_RESEND_BLOCK = hPrev;
+  check('ハードル再送: closedStateOf の控えから、既定では新しい行として足さず SALES_HURDLE_RESEND_BLOCK=0 なら足す',
+    hSt.similar.length === 1 && hOn !== null && hOn.appends.length === 0 && hOff !== null && hOff.appends.length === 1);
 
   // ===== 氏名を外に出さない =====
   section('要員の氏名: displayName・営業リスト・タブ名・判定の入力に出ない');
@@ -5272,6 +5520,19 @@ async function salesListRound2Checks(): Promise<void> {
     tabOf('A.B', ['スキルシートA.B', 'スキルシート_A.B']) === 'スキルシート_A.B');
   check('スキルシートのタブ: 別の要員の名前を含むタブ・正規表現の特殊文字の読み替え・名前の無いタブは一致しない',
     tabOf('A.B', ['スキルシート_A.BC']) === null && tabOf('A.B', ['スキルシートAxB']) === null && tabOf('A.B', ['スキルシート一覧']) === null);
+  const people = ['A.B', 'C.D', 'E.F'];
+  check('スキルシートのタブ: イニシャルの順が逆のタブ（A.B の分が「スキルシート_B.A」）も、要員リストの名前を渡せば拾う',
+    tabOf('A.B', ['要員', 'スキルシート_B.A', 'スキルシート_C.D'], people) === 'スキルシート_B.A' && tabOf('A.B', ['スキルシートＢ・Ａ'], people) === 'スキルシートＢ・Ａ');
+  check('スキルシートのタブ: 名前を渡さないとき・正しいタブがあるときは今までどおり（逆順のタブは使わない）',
+    tabOf('A.B', ['スキルシート_B.A']) === null && tabOf('A.B', ['スキルシート_B.A', 'スキルシート_A.B'], people) === 'スキルシート_A.B');
+  check('スキルシートのタブ: 逆順の名前の要員が要員リストにいる・逆順のタブが2つある・同じ文字の名前（A.A）なら拾わない',
+    tabOf('A.B', ['スキルシート_B.A'], ['A.B', 'B.A']) === null && tabOf('A.B', ['スキルシート_B.A', 'スキルシートB.A'], people) === null &&
+      tabOf('A.A', ['スキルシート_A.A2'], ['A.A']) === null);
+  const reversedGid = rosterEngineersFromValues({
+    spreadsheetId: 'sheet_x', rows: [['状況', '名前', '稼働開始時期', 'サマリ'], ['営業中', 'A.B', '即日', '■スキル：Java'], ['営業終了', 'C.D', '', '']],
+    gidOf: new Map([['要員', 1], ['スキルシート_B.A', 4343]]), sheetTexts: new Map(),
+  }, new Date('2026-10-04T00:00:00Z'));
+  check('要員リスト: イニシャルの順が逆のスキルシートのタブでもリンク（#gid）が入る', (reversedGid[0]?.skillSheetUrl ?? '').endsWith('#gid=4343'), reversedGid[0]?.skillSheetUrl);
   const tabGid = rosterEngineersFromValues({
     spreadsheetId: 'sheet_x', rows: [['状況', '名前', '稼働開始時期', 'サマリ'], ['営業中', 'A.B', '即日', '■スキル：Java']],
     gidOf: new Map([['要員', 1], ['スキルシートA.B', 4242]]), sheetTexts: new Map(),
@@ -5302,6 +5563,14 @@ async function salesListRound2Checks(): Promise<void> {
     const viaJson = await readRawAttachments(wrapped, outDir, 'case2');
     check('添付の読み取り（RAW の保存ファイル）: JSON の raw（base64url の MIME）も同じ結果・Message-ID が無ければ false',
       viaJson.attachments.length === 2 && viaJson.attachments.find((a) => a.kind === 'sheet')?.textChars === sheet?.textChars && viaJson.messageIdHeaderPresent === false && rawMimeOf(wrapped).toString().startsWith('From: Sales'));
+    const htmlOnly = ['From: Sales <sales@partner.example>', 'To: us@our.example', 'Subject: list', 'MIME-Version: 1.0', 'Content-Type: multipart/alternative; boundary="ALT"', '',
+      '--ALT', 'Content-Type: text/plain; charset=utf-8', '', 'https://list.example/view', '--ALT', 'Content-Type: text/html; charset=utf-8', '',
+      '<html><body><p>■案件名：架空の基幹システム開発</p><p>■必須スキル：Java、Spring Boot、PostgreSQL、詳細設計から結合テストまでの経験</p><p>■場所：東京都内（一部リモート）</p><table><tr><td>■案件名：架空のインフラ運用</td></tr></table></body></html>', '--ALT--', ''].join('\r\n');
+    const linkOnly = await readRawAttachments(Buffer.from(htmlOnly), outDir, 'case_html');
+    check('添付の読み取り: 本文がリンクだけのメールは、本番と同じく HTML を文字にした本文を body に返す（bodyChars つき）',
+      linkOnly.body.includes('架空の基幹システム開発') && linkOnly.body.includes('架空のインフラ運用') && !linkOnly.body.includes('<p>') &&
+        linkOnly.bodyChars === linkOnly.body.length && eml.body.includes('body text'), JSON.stringify({ chars: linkOnly.bodyChars }));
+    check('添付の読み取り: リンクだけのメールは listPageUrl（本文のリンク）を返し、普通のメールは空', linkOnly.listPageUrl === 'https://list.example/view' && eml.listPageUrl === '', linkOnly.listPageUrl);
     let bad = '';
     try {
       rawMimeOf(Buffer.from('{"other":1}'));
@@ -5339,8 +5608,38 @@ async function salesListRound2Checks(): Promise<void> {
     { projectId: 'p2', judgment: { requirements: [{ quote: '【必須】Java 3年以上' }, { quote: '尚可 AWS' }] } },
     { projectId: 'pX', judgment: { requirements: [{ quote: '案件のメール不明' }] } },
   ];
-  check('本文の写しのずれ: quote が bodyHead（＋attachmentText）に無い割合（空白・改行・全角半角は無視。空の quote・メール不明は数えない）',
-    quoteMissingPct(gapRows, gapJudged, gapProj) === 40 && quoteMissingPct(gapRows, [], gapProj) === null);
+  check('本文の写しのずれ: quote が bodyHead（＋attachmentText）に無い割合（案件が1件だけのメールの判定に絞る。空白・改行・全角半角は無視。空の quote・メール不明は数えない）',
+    quoteMissingPct(gapRows, gapJudged, gapProj) === 33.3 && quoteMissingPct(gapRows, [], gapProj) === null);
+  const quoteRows = [
+    { messageId: 'q1', kind: 'project', extraction: { projects: [{}] }, bodyHead: 'あ'.repeat(100) },
+    { messageId: 'q3', kind: 'project', extraction: { projects: [{}, {}, {}] }, bodyHead: 'あ'.repeat(100) },
+  ];
+  const quoteProj = new Map([['a', 'sesmail_q1'], ['b', 'sesmail_q3']]);
+  const qj = (id: string) => [{ projectId: id, judgment: { requirements: [{ quote: '本文に無い決まり' }] } }];
+  check('本文の写しのずれ: 案件1件のメールで引用が無ければ数え、案件3件のメールで引用が無くても数えない',
+    quoteMissingPct(quoteRows, qj('a'), quoteProj) === 100 && quoteMissingPct(quoteRows, qj('b'), quoteProj) === null &&
+      quoteMissingPct(quoteRows, [...qj('a'), ...qj('b'), { projectId: 'a', judgment: { requirements: [{ quote: 'ああ' }] } }], quoteProj) === 50);
+  const tWb = xlsxUtils.book_new();
+  xlsxUtils.book_append_sheet(tWb, xlsxUtils.aoa_to_sheet([
+    ['項目', '案件A', '案件B'], ['メインスキル', 'Java', 'Python'], ['単金', '80万', '70万'], ['作業場所', '東京', ''],
+    ['面談回数', '1回', '2回'], ['案件概要', '業務システム開発\n詳細設計から', 'データ基盤構築'],
+  ]), 'T');
+  const tText = spreadsheetBufferToText(writeXlsx(tWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer);
+  check('表計算の添付: 1列目が項目名で各列が1案件の表は、【案件 N】の列ごとのまとまりにする（空の項目は出さない・値の改行はそのまま）',
+    tText.startsWith('【シート: T】\n【案件 1】\n項目: 案件A\nメインスキル: Java\n単金: 80万\n作業場所: 東京\n面談回数: 1回\n案件概要: 業務システム開発\n詳細設計から\n\n【案件 2】\n') &&
+      tText.includes('単金: 70万') && !tText.includes('作業場所: \n') && !tText.split('【案件 2】')[1].includes('作業場所'), tText);
+  const nWb = xlsxUtils.book_new();
+  xlsxUtils.book_append_sheet(nWb, xlsxUtils.aoa_to_sheet([['案件名', '単金', '作業場所', '面談回数'], ['A開発', '80万', '東京', '1回'], ['B開発', '70万', '大阪', '2回']]), 'N');
+  xlsxUtils.book_append_sheet(nWb, xlsxUtils.aoa_to_sheet([['メインスキル', 'Java', 'Go'], ['単金', '80万', '70万'], ['作業場所', '東京', '大阪']]), 'F');
+  const nText = spreadsheetBufferToText(writeXlsx(nWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer);
+  check('表計算の添付: 行が案件の普通の表と、項目名が3行以下の表はこれまでどおり CSV',
+    !nText.includes('【案件') && nText.includes('案件名,単金,作業場所,面談回数\nA開発,80万,東京,1回') && nText.includes('メインスキル,Java,Go'), nText);
+  const lWb = xlsxUtils.book_new();
+  xlsxUtils.book_append_sheet(lWb, xlsxUtils.aoa_to_sheet([['案件名', '単金', '場所'], ['基幹システム新規開発（Java）', '60万', '東京'],
+    ['物流システム新規構築支援', '65万', '大阪'], ['ECサイト新規開発プロジェクト', '70万', '東京'], ['業務アプリ新規開発メンバー', '55万', '横浜']]), 'L');
+  const lText = spreadsheetBufferToText(writeXlsx(lWb, { type: 'buffer', bookType: 'xlsx' }) as Buffer);
+  check('表計算の添付: 行が案件の表で1列目の案件名に「新規」などの語があっても、列が案件の表と取り違えない（項目名は12文字以下）',
+    !lText.includes('【案件') && lText.includes('案件名,単金,場所'), lText);
   const mat = attachmentMaterial('本文の先頭', '■案件名\nJava開発A', 'あ'.repeat(9000), ['list.xlsx']);
   check('試運転の案件の材料: 抽出の入力は本文の後ろに【添付: 名前】つきで（40000文字まで）、案件詳細は本文の抜粋の後ろに「【添付より】」で600文字まで',
     mat.body.startsWith('本文の先頭\n\n【添付: list.xlsx】\n') && mat.body.length === '本文の先頭\n\n【添付: list.xlsx】\n'.length + 9000 &&
@@ -5352,6 +5651,16 @@ async function salesListRound2Checks(): Promise<void> {
   const none = attachmentMaterial('本文', '抜粋', undefined, undefined);
   check('試運転の案件の材料: 添付の文字が無ければ今までどおり（本文・抜粋のまま）。抜粋が空でも添付だけで詳細になる',
     none.body === '本文' && none.detail === '抜粋' && attachmentMaterial('本文', '', '表の文字', []).detail === '【添付より】\n表の文字');
+  const rows = Array.from({ length: 4000 }, (_, i) => `架空案件${i},Java,60万,東京`).join('\n');
+  const sp = splitTextParts(rows, 40_000, 40_000, 3);
+  check('長い添付を分ける: 4万文字ずつ・切れ目の行は次の部の先頭から読み直す・回数の上限で読み残しの印',
+    sp.parts.length > 0 && sp.parts.every((x) => x.length <= 40_000) && sp.parts[0].startsWith('架空案件') && rows.slice(0, 40_000 + 40).includes(sp.parts[0].slice(0, 40)) &&
+      attachmentTextParts(rows, 5).parts.join('').length >= rows.length && attachmentTextParts(rows, 5).rest === false && attachmentTextParts(rows, 1).rest === true &&
+      attachmentTextParts(rows, 1).parts.length === 1 && attachmentTextParts('短い', 5).parts.join() === '短い',
+    show({ n: sp.parts.length, len: rows.length }));
+  const twoTitles = attachmentMaterial('本文', '', `■案件名：架空の基幹開発\nJava\n${'x'.repeat(700)}\n■案件名：架空のインフラ構築\nLinux\n`, ['l.xlsx'], { titles: ['架空の基幹開発', '架空のインフラ構築'], index: 1 });
+  check('試運転の案件詳細: 添付が案件の一覧なら、その案件の部分を【添付より】に入れる（先頭の別の案件にしない）',
+    twoTitles.detail.includes('架空のインフラ構築') && twoTitles.detail.includes('Linux') && !twoTitles.detail.includes('架空の基幹開発'), twoTitles.detail);
 }
 
 // テスト用の最小の PDF（1ページ・Helvetica で1行の文字）。xref は byte offset で正しく組む
@@ -5374,6 +5683,32 @@ function minimalTextPdf(text: string): Buffer {
   out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')}`;
   out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
   return Buffer.from(out, 'latin1');
+}
+
+// 1通に複数の要員が載ったメールから本人の部分だけを切り出す（作り物のデータだけ）
+function engineerSectionChecks(): void {
+  section('外部マッチ: 複数人のメールから本人の部分を切り出す');
+  const body = [
+    '下記要員をご紹介します。', '',
+    'A.B 50万 1月〜 / Java / 30歳＠架空台', 'C.D 60万 1月〜 / PHP / 41歳＠見本町', '',
+    'A.B', '==========', '氏　名：A.B（30歳）', '最寄り：架空台駅', '経歴：Javaの開発', '※C.D見本町駅と体制必須', '',
+    '【氏名】CD（41歳/男性）', '【最寄】見本町駅', '【経歴】PHPの開発', '',
+    '■氏 名：E・F＜25歳＞', '■最 寄：例示駅', '■経歴：監視',
+  ].join('\n');
+  const people = [
+    { displayName: 'A.B.', station: '仮想線 架空台駅', age: 30 },
+    { displayName: 'C.D', station: '見本町駅', age: 41 },
+    { displayName: 'E.F.', station: '例示駅', age: 25 },
+    { displayName: 'X.Y.', station: '不在駅', age: 50 },
+  ];
+  const [ab, cd, ef, xy] = engineerSections(body, people);
+  check('冒頭の一覧の行でなく、本人の経歴が書かれた部分を切り出す', ab.includes('Javaの開発') && !ab.includes('PHP') && cd.includes('PHPの開発') && !cd.includes('Java'), JSON.stringify([ab, cd]));
+  check('「E・F」の書き方も拾い、最後の人の部分は後ろまで', ef.includes('監視') && !ef.includes('PHP'), JSON.stringify(ef));
+  check('見つからない人は空文字（別の人の経歴を渡さない）', xy === '');
+  check('1人だけのメールは本文をそのまま', engineerSections(body, [people[0]])[0] === body);
+  const noName = engineerSections('【年齢】61歳\n【最寄】架空台駅\n運用の経験\n\n【年齢】58歳\n【最寄】見本町駅\n開発の経験', [
+    { displayName: 'S.T.', station: '架空台駅', age: 61 }, { displayName: 'T.R.', station: '見本町駅', age: 58 }]);
+  check('名前の欄が無いメールは、年齢と駅で切り出す', noName[0].includes('運用') && !noName[0].includes('開発') && noName[1].includes('開発') && !noName[1].includes('運用'), JSON.stringify(noName));
 }
 
 // 試運転の bodyFix: 作業記録の get_thread の結果から bodyHead を機械で差し替える（作り物のデータだけ）
@@ -5423,6 +5758,24 @@ function bodyFixChecks(): void {
     check('bodyFix: 件数は rows 4・replaced 2・notFound 1・skippedLinkOnly 1・transcripts 1', res.rows === 4 && res.replaced === 2 && res.notFound === 1 && res.skippedLinkOnly === 1 && res.transcripts === 1, show(res));
     check('bodyFix: 書き換え前の元が out_backup に残る（2回目の実行でも元のまま）',
       (() => { fixRunDir(join(dir, 'run'), join(dir, 'sub')); return readFileSyncB(join(dir, 'run', 'out_backup', 'c01.jsonl'), 'utf8') === original && readdirSyncBf(join(dir, 'run', 'out_backup')).length === 1; })());
+    // HTMLだけのメール（plaintextBody が空）は本番と同じく HTML を文字にした本文、plain があれば plain
+    const htmlRun = join(dir, 'run2');
+    mkdirSyncBf(join(htmlRun, 'out'), { recursive: true });
+    const htmlTdir = join(dir, 'sub2');
+    mkdirSyncBf(htmlTdir, { recursive: true });
+    const htmlText = '合成の案件本文です。担当工程は設計から結合テストまで。'.repeat(8);
+    const htmlThread = (id: string, plain: string, html: string) => JSON.stringify({ id, messages: [{ id: 'm0', internalDate: '1', plaintextBody: plain, htmlBody: html }] });
+    writeFileSyncForEval(join(htmlTdir, 'a.jsonl'), [
+      userLine([{ type: 'tool_result', tool_use_id: 'h1', content: htmlThread('thH', '', `<html><body><p>${htmlText}</p></body></html>`) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'h2', content: htmlThread('thP', 'PLAIN'.repeat(60), '<p>HTML</p>') }]),
+    ].join('\n'));
+    const hFile = join(htmlRun, 'out', 'c01.jsonl');
+    writeFileSyncForEval(hFile, ['thH', 'thP'].map((id) => JSON.stringify({ threadId: id, messageId: id, kind: 'project', bodyHead: '' })).join('\n'));
+    const hres = fixRunDir(htmlRun, htmlTdir);
+    const [hh, hp] = readFileSyncB(hFile, 'utf8').split('\n').map((x) => JSON.parse(x) as { bodyHead?: string });
+    check('bodyFix: HTMLだけのメール（plaintextBody が空）は htmlBody を文字にした本文を bodyHead にし、skippedLinkOnly に数えない',
+      !!hh.bodyHead && hh.bodyHead.includes('合成の案件本文です') && !hh.bodyHead.includes('<') && hres.skippedLinkOnly === 0, show(hh.bodyHead?.slice(0, 40)));
+    check('bodyFix: plaintextBody がある（HTMLより十分長い）メールは従来どおり plain を使う', hp.bodyHead === 'PLAIN'.repeat(60) && hres.replaced === 2, show(hp.bodyHead?.slice(0, 20)));
     const cli = JSON.stringify(res);
     check('bodyFix: 標準出力に出す内容は件数の JSON だけ（本文・件名・スレッドIDを含まない）',
       cli === JSON.stringify({ rows: 4, replaced: 2, notFound: 1, skippedLinkOnly: 1, skippedBySubject: 0, transcripts: 1 }) && logs.length === 0 && !cli.includes('thA') && !cli.includes('あ'));
@@ -5454,6 +5807,10 @@ function bodyFixMessageChecks(): void {
       userLine([{ type: 'tool_result', tool_use_id: 'd', content: message('thC', '2000', bodyM) }]),
       userLine([{ type: 'tool_result', tool_use_id: 'e', content: message('thD', '5000', bodyM) }]),
       userLine([{ type: 'tool_result', tool_use_id: 'f', content: thread('thD', [{ d: '5000', b: bodyT }, { d: '5000', b: bodyT }]) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'g', content: JSON.stringify({ id: 'thE', messages: [{ id: 'm0', internalDate: '5000' }, { id: 'm1', internalDate: '6000' }] }) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'h', content: message('thE', '6000', bodyM) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'i', content: thread('thF', [{ d: '6000', b: 'https://example.com/a' }]) }]),
+      userLine([{ type: 'tool_result', tool_use_id: 'j', content: JSON.stringify({ id: 'msg_thF', threadId: 'thF', internalDate: '6000', plaintextBody: 'https://example.com/a', htmlBody: `<p>${'H'.repeat(300)}</p>` }) }]),
     ];
     writeFileSyncForEval(join(dir, 'sub', 'agent-y.jsonl'), lines.join('\n'));
     const rows = [
@@ -5461,6 +5818,8 @@ function bodyFixMessageChecks(): void {
       { threadId: 'thC', messageId: 'thC', kind: 'project', bodyHead: 'hand' },
       { threadId: 'thD', messageId: 'thD', kind: 'project', bodyHead: 'hand' },
       { threadId: 'thB', messageId: 'thB', kind: 'engineer', bodyHead: '', skippedBySubject: true },
+      { threadId: 'thE', messageId: 'thE', kind: 'project', bodyHead: '' },
+      { threadId: 'thF', messageId: 'thF', kind: 'project', bodyHead: '' },
     ];
     const outFile = join(dir, 'run', 'out', 'c00.jsonl');
     const original = `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`;
@@ -5469,12 +5828,14 @@ function bodyFixMessageChecks(): void {
     const res = fixRunDir(join(dir, 'run'), join(dir, 'sub'));
     console.log = origLog;
     const after = readFileSyncB(outFile, 'utf8').split('\n');
-    const [b, c, d] = [0, 1, 2].map((i) => JSON.parse(after[i] ?? '{}') as { bodyHead?: string });
+    const [b, c, d, e, f] = [0, 1, 2, 4, 5].map((i) => JSON.parse(after[i] ?? '{}') as { bodyHead?: string });
+    check('bodyFix: 本文を含まない形式の get_thread より、同じ時刻で本文のある get_message を使う', e.bodyHead === bodyM, show(e.bodyHead?.[0]));
+    check('bodyFix: get_message の htmlBody も読む（plain がリンクだけのとき）', f.bodyHead?.includes('H'.repeat(300)) === true, show(f.bodyHead?.slice(0, 5)));
     check('bodyFix: get_thread と get_message の両方があれば最新メッセージの internalDate が大きい方（get_message が新しければ get_message・get_thread が新しければ get_thread）',
       b.bodyHead === bodyM && c.bodyHead === bodyN, show([b.bodyHead?.[0], c.bodyHead?.[0]]));
     check('bodyFix: internalDate が同じなら messages が多い方（get_thread の2通）', d.bodyHead === bodyT, show(d.bodyHead?.[0]));
     check('bodyFix: skippedBySubject の行は差し替えず、replaced・notFound にも数えない（skippedBySubject の件数だけ）',
-      after[3] === JSON.stringify(rows[3]) && res.rows === 4 && res.replaced === 3 && res.notFound === 0 && res.skippedBySubject === 1, show(res));
+      after[3] === JSON.stringify(rows[3]) && res.rows === 6 && res.replaced === 5 && res.notFound === 0 && res.skippedBySubject === 1, show(res));
   } finally {
     console.log = origLog;
     rmSync(dir, { recursive: true, force: true });
@@ -5508,17 +5869,29 @@ function trialWindowsChecks(): void {
   check('internalDateOfId: 16進IDを 20bit 右に寄せた ms', internalDateOfId(id) === Number(BigInt('0x' + id) >> 20n) && internalDateOfId(id) > 1.5e12 && internalDateOfId(id) < 2e12, show(internalDateOfId(id)));
   const busyNow = jst(6, 10) + 1800; // 火 10:30。0〜1 時間前は 09:30〜10:30
   const gb = hourGroups(busyNow - 5 * 3600, busyNow, busyNow);
-  check('hourGroups: 平日 10:30 から5時間前まで（08:00 以降の昼は1時間ずつ）', gb.hours.length === 5 && gb.groups.length >= 3 && at2(gb.groups, 0).length === 1 && at2(gb.groups, 1).length === 1, show(gb.groups));
+  check('hourGroups: 平日 10:30 から5時間前まで（検索の遅れ30分・届く遅れ15分込みで6時間。08:00 以降の昼は1時間ずつ）', gb.hours.length === 6 && gb.groups.map((g) => g.length).join() === '1,1,1,3', show(gb.groups));
   const sunNow = jst(11, 3); // 日 03:00（JST）
   const q0 = listQueryOf(0);
   const q3 = listQueryOf(3);
   check('listQueryOf: 時間ごとの範囲に要員メールの件名の除外が付く（「要員」単独は除外しない）',
     q0.startsWith('label:SES newer_than:1h ') && q3.startsWith('label:SES newer_than:4h older_than:3h ') && q3.includes('-subject:"要員紹介"') && !/-subject:"?(要員|人材|技術者)"?( |$)/.test(q3), q3);
   const gs = hourGroups(sunNow - 14 * 3600, sunNow, sunNow);
-  check('hourGroups: 日曜の夜は6時間ずつ（14時間 → 6+6+2）、先頭は 0 時間前', gs.hours.length === 14 && gs.groups.map((g) => g.length).join() === '6,6,2' && at2(gs.groups, 0)[0] === 0, show(gs.groups));
+  check('hourGroups: 日曜の夜は6時間ずつ（14時間+遅れ45分 → 6+6+3）、先頭は 0 時間前', gs.hours.length === 15 && gs.groups.map((g) => g.length).join() === '6,6,3' && at2(gs.groups, 0)[0] === 0, show(gs.groups));
+  const nearHour = hourGroups(busyNow - 3588, busyNow, busyNow);
+  check('hourGroups: start が1時間の少し手前なら、検索の遅れを見込んで 1〜2 時間前も覆う', nearHour.hours.join() === '0,1', show(nearHour.hours));
+  const recent = hourGroups(busyNow - 600, busyNow, busyNow);
+  check('hourGroups: start が10分前なら遅れの30分と15分を足しても 0 時間前だけ', recent.hours.join() === '0', show(recent.hours));
   const rowsIn = [`T1\tM1\t${5000}\tf\ts\t1`, `T1\tM2\t${9000}\tf\ts\t2`, `T2\tM3\t${1000}\tf\ts\t1`, `T3\tM4\t${99000}\tf\ts\t1`, ''];
   const fx = fixListRows(rowsIn, 3, 20);
   check('fixListRows: start 未満・end 超過を落とし、threadId の重複は internalDate が大きい行を残す', fx.read === 4 && fx.rows.length === 1 && fx.rows[0]?.includes('\tM2\t') === true && fx.dropped === 3 && fixListRows(rowsIn, 3).rows.length === 2, show(fx));
+  const lateRow = (thread: string, latest: string, sec: number): string => `${thread}\t${latest}\t${sec * 1000}\tf\ts\t1`;
+  const lateRows = [lateRow('L1', '', 9_950), lateRow('L2', 'M2', 9_950), lateRow('L3', 'M3b', 9_960), lateRow('L4', '', 9_000), lateRow('L5', '', 10_100), lateRow('L6', '', 10_300)];
+  const known = new Set(['L2', 'M2', 'L3', 'M3a', 'L5']);
+  const late = fixListRows(lateRows, 10_000, 10_200, known);
+  check('fixListRows: 前の回の一覧があれば、始まりの15分前までで前の回に無いメール（同じスレッドの新しい返信も）を拾う。15分より前・終わりより後は落とす',
+    late.rows.map((l) => l.split('\t')[0]).sort().join() === 'L1,L3,L5' && late.late === 2, show(late));
+  check('fixListRows: 前の回の一覧が無ければさかのぼらない', fixListRows(lateRows, 10_000, 10_200).rows.length === 1 && fixListRows(lateRows, 10_000, 10_200).late === 0);
+  check('knownIdsOf: 前の回のフォルダの指定が無い・一覧が無いときは undefined', knownIdsOf(undefined) === undefined && knownIdsOf('/nonexistent-run-dir') === undefined);
 }
 
 // Claude API の残高があるあいだは本番バッチ、尽きたら試運転に引き継ぐ担当の持ち合い（作り物のデータだけ）
@@ -6004,6 +6377,26 @@ function trialUsageChecks(): void {
   check('writePlan verify: 書いた後のシートと比べ、違うセルだけ1セルの書き直しにする（受信日時・追加日時・最終更新の列は除く）',
     ver.checked === 23 && ver.fixes.length === 1 && ver.fixes[0].range === "'全体'!S9" && ver.fixes[0].values[0][0] === 'n18', show({ checked: ver.checked, fixes: ver.fixes.map((f) => f.range) }));
 
+  {
+    const extRow = (): string[] => Array.from({ length: 31 }, (_, i) => `v${i}`);
+    const planned = [{ range: "'外部マッチ'!A40:AE40", values: [extRow()] }];
+    const readback = (row: string[]) => sheetRowsOf({ range: "'外部マッチ'!A1:AE40", values: [...Array.from({ length: 39 }, () => [] as string[]), row] });
+    const same = verifyWrites(planned, readback(extRow()), EXT_VERIFY_SKIP);
+    check('writePlan verify-ext: 同じ行は違い0', same.checked === 30 && same.fixes.length === 0, show({ checked: same.checked, n: same.fixes.length }));
+    const long = Array.from({ length: 400 }, (_, i) => `案件の本文${i}`).join('/');
+    const pl2 = [{ range: "'外部マッチ'!A40:AE40", values: [extRow().map((v, i) => (i === 28 ? long : v))] }];
+    const rb = extRow().map((v, i) => (i === 28 ? long.replace('本文200', '本丈200') : v));
+    const diff = verifyWrites(pl2, readback(rb), EXT_VERIFY_SKIP);
+    check('writePlan verify-ext: 長い文の1文字違いは AC40 の1セルの書き直し', diff.fixes.length === 1 && diff.fixes[0].range === "'外部マッチ'!AC40" && diff.fixes[0].values[0][0] === long, show(diff.fixes.map((f) => f.range)));
+    const nb = verifyWrites(planned, readback(extRow().map((v, i) => (i === 10 ? ` ${v}\u00a0` : v))), EXT_VERIFY_SKIP);
+    check('writePlan verify-ext: NBSP・前後の空白の違いは同じ', nb.fixes.length === 0);
+    const withCell = (v: string): string[] => extRow().map((x, i) => (i === 10 ? v : x));
+    const dtv = (planned10: string, read10: string) => verifyWrites([{ range: "'外部マッチ'!A40:AE40", values: [withCell(planned10)] }], readback(withCell(read10)), EXT_VERIFY_SKIP);
+    check('writePlan verify-ext: 日時の時の0埋め（08:35 と 8:35）の違いは同じ', dtv('2026/11/26 08:35', '2026/11/26 8:35').fixes.length === 0);
+    check('writePlan verify-ext: 日付の月日の0埋め（2026/01/05 と 2026/1/5）の違いは同じ', dtv('2026/01/05', '2026/1/5').fixes.length === 0);
+    check('writePlan verify-ext: 日時の分が違えば1セルの書き直し', dtv('2026/11/26 08:35', '2026/11/26 8:36').fixes.length === 1);
+  }
+
   // 再送の判定の使い回し
   const proj = (over: Partial<Parameters<typeof contentKeyOf>[0]> = {}) => ({
     title: '在庫管理システム改修', requiredSkills: ['Java', 'SQL'], rateMin: 60, rateMax: 70, prefecture: '東京都', startDate: '2026-11-01', startPeriod: '11月', ...over,
@@ -6102,6 +6495,40 @@ async function inexperiencedChecks(): Promise<void> {
     JSON.stringify(idsOf([unknownPref], [pMetro])) === JSON.stringify(['U1|p_metro']) && metroResidenceSkippedCount([unknownPref], [pMetro], NOW) === 0);
   check('監視の組にも「地方不可」で除いた組は入らない', auditPairsForJudge([gunma], [pMetro], 10, NOW).length === 0);
 
+  // 関東圏内が条件（1都6県）
+  check('requiresKantoResidence: 「関東圏内」「関東圏在住の方のみ」「関東在住」「関東の方のみ」は true',
+    ['関東圏内', '関東圏在住の方のみ', '関東在住', '関東の方のみ'].every(requiresKantoResidence));
+  check('requiresKantoResidence: 「【関東】」「関東出社可能」「関東以外も可」は false',
+    !['【関東】', '関東出社可能', '関東以外も可'].some(requiresKantoResidence));
+  const hokkaido = own('H1', { skills: ['Linux'], prefecture: '北海道' });
+  const pKantoOnly = project({ id: 'p_kanto_only', title: 'Linux運用', requiredSkills: ['Linux'], rateMax: 40, prefecture: '東京都', location: '新宿（フルリモート不可・関東圏内）', detail: '' });
+  check('組の選び方: 北海道在住の要員 × 「関東圏内」の案件は外れ、数に数える',
+    idsOf([hokkaido], [pKantoOnly]).length === 0 && metroResidenceSkippedCount([hokkaido], [pKantoOnly], NOW) === 1);
+  check('組の選び方: 群馬在住の要員 × 「関東圏内」の案件は通る（数えない）',
+    JSON.stringify(idsOf([gunma], [pKantoOnly])) === JSON.stringify(['G1|p_kanto_only']) && metroResidenceSkippedCount([gunma], [pKantoOnly], NOW) === 0);
+  check('組の選び方: 東京在住の要員 × 「関東圏内」の案件は通る',
+    JSON.stringify(idsOf([tokyo], [pKantoOnly])) === JSON.stringify(['T1|p_kanto_only']) && metroResidenceSkippedCount([tokyo], [pKantoOnly], NOW) === 0);
+
+  // 案件の必須の性別指定
+  const gOf = requiredGenderOf;
+  check('requiredGenderOf: 「26～35歳までの女性」「女性のみ」「営業経験2年ある女性」は女性、「男性限定」は男性',
+    gOf('26～35歳までの女性') === '女性' && gOf('女性のみ') === '女性' && gOf('営業経験2年ある女性') === '女性' && gOf('男性限定') === '男性');
+  check('requiredGenderOf: 「女性活躍中」「女性も歓迎」「男女問わず」「性別不問」「空」は null',
+    ['女性活躍中', '女性も歓迎', '男女問わず', '性別不問', '女性のみ。性別不問', ''].every((t) => gOf(t) === null));
+  check('parseRosterSummary: 「■性　別」の男性・女性を読み、欄が無ければ null',
+    parseRosterSummary('■性　別：男性').gender === '男性' && parseRosterSummary('■性　別：女性').gender === '女性' && parseRosterSummary('■年　齢：30歳').gender === null);
+  const male = own('M1', { skills: ['Linux'], gender: '男性' });
+  const female = own('F1', { skills: ['Linux'], gender: '女性' });
+  const pFemale = project({ id: 'p_female', title: 'Linux運用', requiredSkills: ['Linux', '26～35歳までの女性'], rateMax: 40, detail: '女性のみ' });
+  check('組の選び方: 男性の社員 × 必須に「女性のみ」の案件は組まず、女性・性別不明の社員は組む',
+    JSON.stringify(idsOf([male, tokyo, female], [pFemale])) === JSON.stringify(['F1|p_female', 'T1|p_female']), JSON.stringify(idsOf([male, tokyo, female], [pFemale])));
+  process.env.PROPER_GENDER_GATE = '0';
+  try {
+    check('PROPER_GENDER_GATE=0 なら男性の社員も組む', idsOf([male], [pFemale]).length === 1);
+  } finally {
+    delete process.env.PROPER_GENDER_GATE;
+  }
+
   // 指示文
   check('judgeSystemFor: 未経験の社員の指示文にだけ段落が入り、<engineer_profile> の前に置く',
     judgeSystemFor(newbie).includes(INEXPERIENCED_PARAGRAPH) && judgeSystemFor(newbie).indexOf(INEXPERIENCED_PARAGRAPH) < judgeSystemFor(newbie).indexOf('<engineer_profile>') &&
@@ -6146,6 +6573,7 @@ async function main(): Promise<void> {
     impliesChecks();
     coverageChecks();
     assessmentChecks();
+    memoChecks();
     unknownTokenChecks();
     dateChecks();
     sanityChecks();
@@ -6196,6 +6624,7 @@ async function main(): Promise<void> {
     await securityAuditRound11Checks();
     securityAuditRound12Checks();
     labelStoreChecks();
+    engineerSectionChecks();
     bodyFixChecks();
     bodyFixMessageChecks();
     trialWindowsChecks();
@@ -6208,8 +6637,18 @@ async function main(): Promise<void> {
     labelOutcomeChecks();
     startWaitChecks();
     highRateWeakChecks();
+    basicDesignPriorityChecks();
+    hurdlePriorityChecks();
     await salesKeepWriteChecks();
     salesKeepChecks();
+    externalMatchChecks();
+    fillAgentChecks();
+    externalTidyChecks();
+    externalScreenChecks();
+    findPeopleChecks();
+    rowNoteChecks();
+    stationCommuteChecks();
+    await claudeCodeChecks();
   } finally {
     setDemoOverride(null);
   }
@@ -6830,11 +7269,26 @@ function labelOutcomeChecks(): void {
   const miss = outcomeOf(rows([...base, ['クローズ', ''], ['見送り', '募集終了'], ['見送り', '募集終了']]));
   check('提案済以降が 0 なら 0% で目標未達（クローズ・見送りは提案済以降に数えない）', miss.proposed === 0 && miss.proposedPct === 0 && miss.targetMet === false && miss.skippedPct === 10 && miss.skipReasons['募集終了'] === 2, show(miss));
   const lines = formatResult({ counts: { pairs: 0, withSales: 0, withMemo: 0, excludedNoEngineer: 0, skippedLines: 0, byEngineer: {}, byVerdict: {}, byPriority: {} }, recall: { ai: { total: 0, kept: 0, ratePct: null, missed: [] }, sales: { total: 0, kept: 0, ratePct: null, missed: [] }, negative: { total: 0, kept: 0, ratePct: null } }, outcome: miss, priority: null }, null).join('\n');
+  const hist = (key: string, status: string, seenAt: string): LabelSales => ({ key, seenAt, tab: '全体', status, skipReason: status === '見送り' ? '募集終了' : '', check: '', checkMemo: '', priority: 'B' });
+  const histDir = mkdtempSync(join(tmpdir(), 'ses-labels-history-'));
+  try {
+    appendLabels(histDir, { sales: [hist('a', '提案済', '2026-10-01'), hist('b', '未着手', '2026-10-01')] });
+    appendLabels(histDir, { sales: [hist('a', 'クローズ', '2026-10-02'), hist('b', '見送り', '2026-10-02')] });
+    const latest = latestSales(readLabelStore(histDir).sales);
+    const a = latest.get('a');
+    const b = latest.get('b');
+    const after = outcomeOf([...latest.values()]);
+    check('提案済のあとクローズになった組は提案済に数え営業正例。未着手→見送りは数えない', after.proposed === 1 && a?.status === 'クローズ' && isSalesPositive(a) && !isSalesPositive(b), show(after));
+    check('履歴で数えても見送りの内訳は最新の行のまま。保存した行に proposed は無い',
+      after.skipped === 1 && after.skipReasons['募集終了'] === 1 && !readFileSync(join(histDir, 'sales.jsonl'), 'utf8').includes('proposed'), show(after));
+  } finally {
+    rmSync(histDir, { recursive: true, force: true });
+  }
   check('表示に目標と「目標未達」が出る。載せた組が無ければ判定しない（null）', lines.includes('目標 5%') && lines.includes('目標未達') && outcomeOf([]).targetMet === null);
 }
 
 function startWaitChecks(): void {
-  section('プロパー: 案件の開始が稼働開始よりずっと後の組を外す（PROPER_MAX_START_WAIT_DAYS・既定45日）');
+  section('プロパー: 案件の開始が稼働開始よりずっと後の組を外す（PROPER_MAX_START_WAIT_MONTHS・既定1か月）');
   const own = (id: string, availableFrom: string | null): ProperEngineer => ({
     id, displayName: id, fullName: '', proposalLabel: id, fileId: '', skillSheetUrl: '', skills: ['Linux'], experienceYears: 3, requiredProjectRate: 30,
     residence: '', prefecture: '東京都', availableDate: '', availableFrom, remoteWish: 'unknown', status: 'available',
@@ -6842,26 +7296,147 @@ function startWaitChecks(): void {
   const proj = (id: string, startDate: string | null) => project({ id, title: 'Linux運用', requiredSkills: ['Linux'], rateMax: 40, startDate, prefecture: '東京都', location: id });
   const idsOf = (list: ProperEngineer[], projects: Project[]) => ownPairsForJudge(list, projects, 100, NOW).map((p) => `${p.match.ownEngineerId}|${p.match.projectId}`).sort();
   const e = own('E1', '2026-12-01');
-  const pJan = proj('p_jan', '2027-01-15');
+  const pJan = proj('p_jan', '2027-01-01');
   const pMar = proj('p_mar', '2027-03-01');
   const pNone = proj('p_none', null);
-  check('稼働開始 12/1 の要員: 開始 1/15（45日後）の案件は通り、開始 3/1 の案件は外れ、開始日不明の案件は通る',
-    JSON.stringify(idsOf([e], [pJan, pMar, pNone])) === JSON.stringify(['E1|p_jan', 'E1|p_none']), JSON.stringify(idsOf([e], [pJan, pMar, pNone])));
-  check('外した組は startWaitSkipped に数える（通った組・日付不明は数えない）', startWaitSkippedCount([e], [pJan, pMar, pNone], NOW) === 1 && startWaitSkippedCount([e], [pJan, pNone], NOW) === 0);
+  check('稼働開始 12/1 の要員: 開始 1/1（ちょうど1か月後）と 3/1 の案件は外れ、12/31 と開始日不明の案件は通る',
+    JSON.stringify(idsOf([e], [pJan, pMar, pNone, proj('p_dec31', '2026-12-31')])) === JSON.stringify(['E1|p_dec31', 'E1|p_none']), JSON.stringify(idsOf([e], [pJan, pMar, pNone, proj('p_dec31', '2026-12-31')])));
+  check('外した組は startWaitSkipped に数える（通った組・日付不明は数えない）', startWaitSkippedCount([e], [pJan, pMar, pNone], NOW) === 2 && startWaitSkippedCount([e], [pNone], NOW) === 0);
   check('稼働開始が不明（null）の要員は、遠い開始の案件も通る', JSON.stringify(idsOf([own('E2', null)], [pMar])) === JSON.stringify(['E2|p_mar']));
   const past = own('E3', '2026-09-01');
-  check('稼働開始が今日より前なら今日から数える（今日 9/23 から 10/30 は37日で通り、12/1 は69日で外れる）',
-    JSON.stringify(idsOf([past], [proj('p_oct', '2026-10-30'), proj('p_dec', '2026-12-01')])) === JSON.stringify(['E3|p_oct']));
-  withEnv({ PROPER_MAX_START_WAIT_DAYS: '0' }, () => {
-    check('0 で無効: 開始 3/1 の案件も通り、数えない', JSON.stringify(idsOf([e], [pMar])) === JSON.stringify(['E1|p_mar']) && startWaitSkippedCount([e], [pMar], NOW) === 0);
+  check('稼働開始が今日より前なら今日から数える（今日 9/23 の1か月後 10/23 の前日 10/22 までは通り、10/23 は外れる）',
+    JSON.stringify(idsOf([past], [proj('p_oct', '2026-10-22'), proj('p_dec', '2026-10-23')])) === JSON.stringify(['E3|p_oct']));
+  withEnv({ PROPER_MAX_START_WAIT_MONTHS: '0' }, () => {
+    check('MONTHS=0 で無効: 開始 3/1 の案件も通り、数えない', JSON.stringify(idsOf([e], [pMar])) === JSON.stringify(['E1|p_mar']) && startWaitSkippedCount([e], [pMar], NOW) === 0);
+  });
+  withEnv({ PROPER_MAX_START_WAIT_MONTHS: '4' }, () => {
+    check('上限を 4 か月にすれば開始 3/1 は通る', JSON.stringify(idsOf([e], [pMar])) === JSON.stringify(['E1|p_mar']));
   });
   withEnv({ PROPER_MAX_START_WAIT_DAYS: '120' }, () => {
-    check('上限を 120 日にすれば開始 3/1（90日後）は通る', JSON.stringify(idsOf([e], [pMar])) === JSON.stringify(['E1|p_mar']));
+    check('DAYS=120 を明示すれば日数が優先（MONTHS が既定でも開始 3/1＝90日後は通る）', JSON.stringify(idsOf([e], [pMar])) === JSON.stringify(['E1|p_mar']));
   });
-  check('isStartTooLate: 境界（45日は通し、46日は外す）・日付が読めなければ通す・0 以下は無効',
-    !isStartTooLate('2027-01-15', '2026-12-01', NOW, 45) && isStartTooLate('2027-01-16', '2026-12-01', NOW, 45) &&
-      !isStartTooLate('不明', '2026-12-01', NOW, 45) && !isStartTooLate('2027-03-01', '2026-12-01', NOW, 0));
+  withEnv({ PROPER_MAX_START_WAIT_DAYS: '45' }, () => {
+    check('DAYS=45 を明示すれば日数で判定（1/15 は通り、1/16 は外れる）', JSON.stringify(idsOf([e], [proj('p_15', '2027-01-15'), proj('p_16', '2027-01-16')])) === JSON.stringify(['E1|p_15']));
+  });
+  const today = new Date('2026-11-15T01:00:00Z');
+  const M = { days: 0, months: 1 };
+  check('isStartTooLate(1か月): 稼働開始 12/1 は 12/31 が通り、1/1 ちょうどと 1/2 は外れる',
+    !isStartTooLate('2026-12-31', '2026-12-01', today, M) && isStartTooLate('2027-01-01', '2026-12-01', today, M) && isStartTooLate('2027-01-02', '2026-12-01', today, M));
+  const today20 = new Date('2026-11-20T01:00:00Z');
+  check('isStartTooLate(1か月): 今日 11/20・稼働開始 12/1 は 1/1 が外れ、12/31 は通る',
+    isStartTooLate('2027-01-01', '2026-12-01', today20, M) && !isStartTooLate('2026-12-31', '2026-12-01', today20, M));
+  check('isStartTooLate(1か月): 稼働開始が今日（11/20）より前なら基準は今日（12/20 は外れ、12/19 は通る）',
+    isStartTooLate('2026-12-20', '2026-11-01', today20, M) && !isStartTooLate('2026-12-19', '2026-11-01', today20, M));
+  check('isStartTooLate(1か月): 稼働開始が今日（11/15）より前なら基準は今日（12/15 は外れ、12/14 は通る）',
+    !isStartTooLate('2026-12-14', '2026-11-01', today, M) && isStartTooLate('2026-12-15', '2026-11-01', today, M));
+  check('isStartTooLate(1か月): 月末の調整（1/31 の1か月後 2/28 は外れ、2/27 は通る）',
+    !isStartTooLate('2027-02-27', '2027-01-31', today, M) && isStartTooLate('2027-02-28', '2027-01-31', today, M) && isStartTooLate('2027-03-01', '2027-01-31', today, M));
+  check('isStartTooLate: 1か月で月末が閏年なら 2/29 から外れる（2028-01-31 → 2028-02-29）',
+    !isStartTooLate('2028-02-28', '2028-01-31', today, M) && isStartTooLate('2028-02-29', '2028-01-31', today, M));
+  check('isStartTooLate: days=0 かつ months=0 は常に通す', !isStartTooLate('2030-01-01', '2026-12-01', today, { days: 0, months: 0 }));
+  check('isStartTooLate: days を明示すれば日数で判定し months より優先（45日は通し、46日は外す）',
+    !isStartTooLate('2027-01-15', '2026-12-01', today, { days: 45, months: 1 }) && isStartTooLate('2027-01-16', '2026-12-01', today, { days: 45, months: 1 }));
+  check('isStartTooLate: 日付が読めなければ通す', !isStartTooLate('不明', '2026-12-01', today, M) && !isStartTooLate('2027-03-01', '不明', today, M));
   check('外部要員（BP）の時期判定 isTimingWithinGrace は変えない（開始がずっと後でも通る）', isTimingWithinGrace('2027-03-01', '2026-12-01', NOW));
+}
+
+function basicDesignLevelChecks(eng: EngineerLevel, lvl: (over: Partial<ProjectLevel>) => ProjectLevel): void {
+  section('レベルの軸: 基本設計が必須の案件は、基本設計の経験が無い要員を除外（PROPER_BASIC_DESIGN_STRICT・既定は有効）');
+  const bd = evaluateLevel(lvl({ topPhase: '基本設計' }), eng, 2.4);
+  check('基本設計から・要員の最上流が詳細設計 → 除外（理由に「基本設計が必須」）', bd.verdict === 'exclude' && bd.gaps.some((g) => g.includes('基本設計が必須') && g.includes('詳細設計')), JSON.stringify(bd));
+  const prod = { ...eng, phaseYears: [{ phase: '製造' as const, years: 2 }, { phase: 'テスト' as const, years: 1 }] };
+  check('要員の最上流が製造・テストでも除外', evaluateLevel(lvl({ topPhase: '基本設計' }), prod, 2.4).verdict === 'exclude');
+  const withBasic = { ...eng, phaseYears: [{ phase: '基本設計' as const, years: 2 }, { phase: '詳細設計' as const, years: 2 }] };
+  check('基本設計の経験があれば ok', evaluateLevel(lvl({ topPhase: '基本設計' }), withBasic, 2.4).verdict === 'ok');
+  check('年数の不足が重なっていても、工程で除外なら除外', evaluateLevel(lvl({ skillYears: [{ skill: 'Java', years: 3 }], topPhase: '基本設計' }), eng, 2.4).verdict === 'exclude');
+  const req = evaluateLevel(lvl({ topPhase: '要件定義' }), withBasic, 2.4);
+  check('要件定義の1段不足は今までどおり経験交渉', req.verdict === 'negotiate' && !req.gaps.some((g) => g.includes('基本設計が必須')), JSON.stringify(req));
+  check('詳細設計が必須の案件に製造からの要員は今までどおり経験交渉', evaluateLevel(lvl({ topPhase: '詳細設計' }), prod, 2.4).verdict === 'negotiate');
+  const unknownEng = { skillYears: [], phaseYears: [], role: null };
+  const unk = evaluateLevel(lvl({ topPhase: '基本設計' }), unknownEng, 2.4);
+  check('要員の工程が不明なら今までどおり（除外せず確認事項）', unk.verdict === 'ok' && unk.unknowns.length === 1, JSON.stringify(unk));
+  withEnv({ PROPER_BASIC_DESIGN_STRICT: '0' }, () => {
+    check('0 で無効（今までどおり1段の不足は経験交渉）', evaluateLevel(lvl({ topPhase: '基本設計' }), eng, 2.4).verdict === 'negotiate');
+  });
+  withEnv({ PROPER_BASIC_DESIGN_STRICT: 'false' }, () => {
+    check('false でも無効', evaluateLevel(lvl({ topPhase: '基本設計' }), eng, 2.4).verdict === 'negotiate');
+  });
+}
+
+function basicDesignPriorityChecks(): void {
+  section('営業リスト: 必須に基本設計があり経歴に基本設計の無い組は C（PROPER_BASIC_DESIGN_STRICT）');
+  const base = {
+    id: 'ownmatch_b_p1', ownEngineerId: 'b', ownEngineerName: 'B.B', projectId: 'p1', projectTitle: 'Java開発', projectRate: 60,
+    requiredProjectRate: 55, rateGapMan: 5, meetsRate: true, skillMatchRate: 1, band: 'strong' as const, locationOk: true, timingOk: true,
+    needsReview: false, score: 100, reason: '必要案件単価55万円に対し案件単価60万円。', agentEmail: 'x@example.com', detectedAt: new Date(), properLabel: 'B.B',
+  };
+  const basicReq = { kind: '必須' as const, requirement: 'Java開発経験（基本設計～）', status: 'met' as const, quote: 'Java開発経験（基本設計～）' };
+  const javaReq = { kind: '必須' as const, requirement: 'Java', status: 'met' as const, quote: 'Java' };
+  const basicNice = { kind: '尚可' as const, requirement: '基本設計の経験', status: 'unmet' as const, quote: '基本設計の経験' };
+  const withJ = (checks: Array<Record<string, unknown>>, over: Record<string, unknown> = {}, judgmentOver: Record<string, unknown> = {}) =>
+    ({ ...base, ...over, judgment: { verdict: 'recommend', work: '', met: [], gaps: [], levelFit: '', pitch: '', concerns: [], reviewNotes: [], checks, ...judgmentOver } }) as unknown as ProperCandidate;
+  const none = { engineerHasBasicDesign: false };
+  check('必須に基本設計があり経歴に無ければ C（AI判定が○でも）', salesPriorityOf(withJ([basicReq], none)).startsWith('C'));
+  check('外部設計・概要設計の語でも C', salesPriorityOf(withJ([{ ...basicReq, requirement: '外部設計から' }], none)).startsWith('C') && salesPriorityOf(withJ([{ ...basicReq, requirement: '概要設計経験' }], none)).startsWith('C'));
+  check('C は SALES_MIN_PRIORITY=B の既定で載らない', belowMinPriority(salesPriorityOf(withJ([basicReq], none))));
+  check('案件の必須スキルに基本設計があるときも対象', salesPriorityOf(withJ([javaReq], { ...none, missingSkills: ['基本設計'] })).startsWith('C'));
+  check('経歴に基本設計がある組は今までどおり A', salesPriorityOf(withJ([basicReq], { engineerHasBasicDesign: true })).startsWith('A'));
+  check('経歴の有無が読めない候補（未設定）は対象外', salesPriorityOf(withJ([basicReq])).startsWith('A'));
+  check('尚可にだけ基本設計がある組は対象外', salesPriorityOf(withJ([javaReq, basicNice], none)).startsWith('A'));
+  check('IT 未経験×未経験可の組は対象外（B のまま）', salesPriorityOf(withJ([basicReq], none, { inexperiencedOk: true })).startsWith('B'));
+  check('規則を入れる前の優先度（ラベルの確認用）は A のまま', salesPriorityWithoutBasicDesignRule(withJ([basicReq], none)).startsWith('A'));
+  const row = salesRowOf(withJ([basicReq], none), undefined);
+  check('確認事項に「基本設計の経験が経歴に無い（必須）」を足す', String(row[SALES_COLUMNS.findIndex((c) => c.name === '確認事項')]).includes('基本設計の経験が経歴に無い（必須）'));
+  const okRow = salesRowOf(withJ([basicReq], { engineerHasBasicDesign: true }), undefined);
+  check('経歴に基本設計があれば確認事項に足さない', !String(okRow[SALES_COLUMNS.findIndex((c) => c.name === '確認事項')]).includes('基本設計の経験が経歴に無い'));
+  withEnv({ PROPER_BASIC_DESIGN_STRICT: '0' }, () => {
+    check('0 で無効（今までどおり A）', salesPriorityOf(withJ([basicReq], none)).startsWith('A') && !isBasicDesignMissing(withJ([basicReq], none)));
+  });
+  check('経歴の判定: 工程の年数に基本設計 / プロフィールの文に語があれば有り、どちらも無ければ無し',
+    hasBasicDesignExperience({ level: { skillYears: [], phaseYears: [{ phase: '基本設計', years: 1 }], role: null } }) &&
+    hasBasicDesignExperience({ profileText: '・外部設計から運用まで担当' }) &&
+    !hasBasicDesignExperience({ level: { skillYears: [], phaseYears: [{ phase: '詳細設計', years: 2 }], role: null }, profileText: '詳細設計・製造を担当' }) &&
+    !hasBasicDesignExperience({}));
+}
+
+function hurdlePriorityChecks(): void {
+  section('営業リスト: 「ハードルが高い」で見送られやすい型は C（PROPER_HURDLE_RULES・既定は有効）');
+  const base = {
+    id: 'ownmatch_u_p1', ownEngineerId: 'u', ownEngineerName: 'U.U', projectId: 'p1', projectTitle: 'サーバ運用保守', projectRate: 60,
+    requiredProjectRate: 55, rateGapMan: 5, meetsRate: true, skillMatchRate: 1, band: 'strong' as const, locationOk: true, timingOk: true,
+    needsReview: false, score: 100, reason: '必要案件単価55万円に対し案件単価60万円。', agentEmail: 'x@example.com', detectedAt: new Date(), properLabel: 'U.U',
+  };
+  const req = (requirement: string, status: 'met' | 'close' | 'unmet' = 'met') => ({ kind: '必須' as const, requirement, status, quote: requirement });
+  const withJ = (checks: Array<Record<string, unknown>>, over: Record<string, unknown> = {}, judgmentOver: Record<string, unknown> = {}) =>
+    ({ ...base, ...over, judgment: { verdict: 'recommend', work: '', met: [], gaps: [], levelFit: '', pitch: '', concerns: [], reviewNotes: [], checks, ...judgmentOver } }) as unknown as ProperCandidate;
+  const ops = { engineerOpsCentered: true };
+  check('規則なしの基準: 運用保守の案件×必須○は A', salesPriorityOf(withJ([req('Linux運用')], ops)).startsWith('A'));
+  check('①運用中心の要員×案件名に構築は C', salesPriorityOf(withJ([req('Linux')], { ...ops, projectTitle: 'AWS基盤構築' })).startsWith('C') &&
+    hurdleRulesOf(withJ([req('Linux')], { ...ops, projectTitle: 'AWS基盤構築' })).includes('運用中心の要員×構築・移行・設計の案件'));
+  check('①必須の文に移行・設計があっても C', salesPriorityOf(withJ([req('サーバ移行経験')], ops)).startsWith('C') && salesPriorityOf(withJ([req('ネットワーク設計')], ops)).startsWith('C'));
+  check('①運用中心でない要員・未設定は対象外（A のまま）',
+    salesPriorityOf(withJ([req('Linux')], { engineerOpsCentered: false, projectTitle: 'AWS基盤構築' })).startsWith('A') && salesPriorityOf(withJ([req('Linux')], { projectTitle: 'AWS基盤構築' })).startsWith('A'));
+  check('②懸念に「経歴に無い」があれば C', salesPriorityOf(withJ([req('Java')], {}, { concerns: ['Spring Bootの実務が経歴に無い'] })).startsWith('C'));
+  check('②懸念の「記載が無い」「経験が無い」も C',
+    salesPriorityOf(withJ([req('Java')], {}, { concerns: ['TypeScriptの記載が無い'] })).startsWith('C') && salesPriorityOf(withJ([req('Java')], {}, { concerns: ['金融の経験が無い'] })).startsWith('C'));
+  check('②懸念がほかの内容なら対象外', salesPriorityOf(withJ([req('Java')], {}, { concerns: ['出社(文京区)が必要'] })).startsWith('A'));
+  check('④一人称・リーダーの必須が近い経験（△）なら C', salesPriorityOf(withJ([req('Java'), req('基本設計以降を一人称で対応', 'close')])).startsWith('C') &&
+    salesPriorityOf(withJ([req('サブリーダー経験', 'close')])).startsWith('C') && salesPriorityOf(withJ([req('PL経験', 'close')])).startsWith('C'));
+  check('④一人称・リーダーの必須が○なら対象外', salesPriorityOf(withJ([req('リーダー経験', 'met')])).startsWith('A'));
+  check('④英単語の一部の PL（PLC・PL/SQL の前後が英字）は語に数えない', salesPriorityOf(withJ([req('PLC制御', 'close')])).startsWith('A') && salesPriorityOf(withJ([req('SAMPLE', 'close')])).startsWith('A'));
+  check('④尚可の一人称は対象外', salesPriorityOf(withJ([req('Java'), { kind: '尚可', requirement: 'リーダー経験', status: 'unmet', quote: 'リーダー経験' }])).startsWith('A'));
+  check('IT 未経験×未経験可の組は対象外（B のまま）', salesPriorityOf(withJ([req('Java', 'unmet')], {}, { inexperiencedOk: true })).startsWith('B'));
+  check('AI判定の無い候補は対象外', hurdleRulesOf({ ...base, ...ops, projectTitle: '基盤構築' } as unknown as ProperCandidate).length === 0);
+  check('C は SALES_MIN_PRIORITY=B の既定で載らない', belowMinPriority(salesPriorityOf(withJ([req('Java', 'unmet')]))));
+  check('規則を入れる前の優先度（ラベルの確認用）は今までどおり', salesPriorityWithoutHurdleRule(withJ([req('Linux')], { ...ops, projectTitle: 'AWS基盤構築' })).startsWith('A'));
+  withEnv({ PROPER_HURDLE_RULES: '0' }, () => {
+    check('0 で無効（今までどおり A）', salesPriorityOf(withJ([req('Linux')], { ...ops, projectTitle: 'AWS基盤構築' })).startsWith('A') && hurdleRulesOf(withJ([req('Java', 'unmet')])).length === 0);
+  });
+  check('運用中心の判定: 運用・保守・監視の語が多く構築・設計の語が少なければ運用中心',
+    isOpsCenteredEngineer({ profileText: 'サーバ運用・監視・障害一次対応・保守。運用手順書の更新。監視設定の変更。' }) &&
+      !isOpsCenteredEngineer({ profileText: '基本設計・詳細設計・製造・テスト。運用保守も担当。' }) &&
+      !isOpsCenteredEngineer({ level: { skillYears: [], phaseYears: [{ phase: '詳細設計', years: 1 }], role: null }, profileText: '運用 運用 運用 保守 保守 監視' }) &&
+      !isOpsCenteredEngineer({ profileText: '運用保守' }) && !isOpsCenteredEngineer({}));
 }
 
 function highRateWeakChecks(): void {
@@ -6932,6 +7507,38 @@ function salesKeepChecks(): void {
       const fresh = planSalesUpdate([sheetRow(target)], [header, sheetRow(target)], () => false, undefined, undefined, { addedAt: at10h, keepHours: 48, engineerActive: () => true });
       return fresh?.updates.length === 1 && fresh.keptRecent === 0 && kept(dup).length === 2;
     })());
+  // 下限より低い候補の要員＋案件名の照合は、候補のメールが行のメール以上に新しいときだけ行を下げる
+  const belowCand = (id: string, receivedAt: Date) => salesRowOf({
+    id, ownEngineerId: 'a', ownEngineerName: 'A.A', projectId: id, projectTitle: '再送の案件', projectRate: 55,
+    requiredProjectRate: 55, rateGapMan: 0, meetsRate: true, skillMatchRate: 1, band: 'strong' as const, locationOk: true, timingOk: true,
+    needsReview: false, score: 100, reason: '', agentEmail: 'x@example.com', detectedAt: new Date(), properLabel: 'A.A',
+  } as unknown as ProperCandidate, { requiredSkills: [], location: '', remote: 'unknown', startPeriod: '', agentCompany: '', agentContact: '', agentEmail: '', receivedAt } as unknown as Project).map((v, i) => (i === col('優先度') ? 'C 要確認' : v));
+  const belowRow = sheetRow('ownmatch_a_proj_0000000m', { 案件名: '再送の案件', 受信日時: '2026/11/25 16:42', 追加日時: '2026/11/25 17:00' });
+  const belowPlan = (recv: Date) => planSalesUpdate([belowCand('ownmatch_a_proj_0000000n', recv)], [header, belowRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00', keepHours: 48, engineerActive: () => true });
+  const olderBelow = belowPlan(new Date('2026-11-25T11:22:00+09:00'));
+  const newerBelow = belowPlan(new Date('2026-11-25T17:30:00+09:00'));
+  check('下限より低い候補が同じ要員＋案件名でも、古いメールのものなら新しいメールの行を消さない', olderBelow?.deleteIds.length === 0 && kept(olderBelow).join() === belowRow[col('ID')], show(olderBelow));
+  check('下限より低い再送（別のメール）が行のメールより新しくても、今ある行は消さずに残す', newerBelow?.deleteIds.length === 0 && kept(newerBelow).join() === belowRow[col('ID')], show(newerBelow));
+  const sameIdBelow = planSalesUpdate([belowCand(belowRow[col('ID')], new Date('2026-11-25T16:42:00+09:00'))], [header, belowRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00', keepHours: 48, engineerActive: () => true });
+  check('同じメール（同じID）の判定し直しで下限より低くなった行は、今までどおり下げる（消す）', sameIdBelow?.deleteIds.join() === belowRow[col('ID')], show(sameIdBelow));
+  // 再送の切り替え: 優先度が上がれば切り替え、同じなら新しいメール、下がるなら今の行のまま
+  const resendRow = sheetRow('ownmatch_a_proj_0000000m', { 案件名: '再送の案件', 優先度: 'B 通常', 受信日時: '2026/11/25 16:42', 追加日時: '2026/11/25 17:00' });
+  const resendPlan = (label: string, recv: Date) => planSalesUpdate([belowCand('ownmatch_a_proj_0000000n', recv).map((v, i) => (i === col('優先度') ? label : v))], [header, resendRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00', keepHours: 48, engineerActive: () => true });
+  const later = new Date('2026-11-25T17:30:00+09:00');
+  const earlier = new Date('2026-11-25T11:22:00+09:00');
+  const up = resendPlan('A 優先', later);
+  check('再送の判定が上がれば（B→A）その再送に切り替える', up?.updates.length === 1 && String(up.updates[0].values[col('優先度')]).startsWith('A') && up.updates[0].values[col('ID')] === 'ownmatch_a_proj_0000000n' && up.appends.length === 0, show(up));
+  const upOld = resendPlan('A 優先', earlier);
+  check('再送の判定が上がれば、メールが古くても切り替える', upOld?.updates.length === 1 && String(upOld.updates[0].values[col('優先度')]).startsWith('A'), show(upOld));
+  const same = resendPlan('B 通常', later);
+  check('再送の判定が同じなら新しいメールに切り替える', same?.updates.length === 1 && same.updates[0].values[col('ID')] === 'ownmatch_a_proj_0000000n' && same.resendKept === 0, show(same));
+  const sameOld = resendPlan('B 通常', earlier);
+  check('再送の判定が同じでもメールが古ければ今の行のまま（書き換えない・足さない）', sameOld?.updates.length === 0 && sameOld.appends.length === 0 && sameOld.deleteIds.length === 0 && sameOld.resendKept === 1 && kept(sameOld).join() === resendRow[col('ID')], show(sameOld));
+  const aRow = sheetRow('ownmatch_a_proj_0000000m', { 案件名: '再送の案件', 優先度: 'A 優先', 受信日時: '2026/11/25 16:42', 追加日時: '2026/11/25 17:00' });
+  const down = planSalesUpdate([belowCand('ownmatch_a_proj_0000000n', later).map((v, i) => (i === col('優先度') ? 'B 通常' : v))], [header, aRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00', keepHours: 48, engineerActive: () => true });
+  check('再送の判定が下がれば（A→B）今の行のまま残す（書き換えない・消さない・足さない）', down?.updates.length === 0 && down.appends.length === 0 && down.deleteIds.length === 0 && down.resendKept === 1 && kept(down).join() === aRow[col('ID')], show(down));
+  const sameIdDown = planSalesUpdate([belowCand(aRow[col('ID')], new Date('2026-11-25T16:42:00+09:00')).map((v, i) => (i === col('優先度') ? 'B 通常' : v))], [header, aRow], () => false, undefined, undefined, { addedAt: '2026/11/25 18:00' });
+  check('同じメール（同じID）の判定し直しで下がったときは今までどおり書き換える', sameIdDown?.updates.length === 1 && String(sameIdDown.updates[0].values[col('優先度')]).startsWith('B'), show(sameIdDown));
   check('addedWithinHours: ちょうど48時間は内、読めなければ偽、0 以下は偽', addedWithinHours('2026/10/01 08:00', '2026/10/03 08:00', 48) && !addedWithinHours('2026/10/01 08:00', '2026/10/03 08:01', 48) &&
     !addedWithinHours('x', '2026/10/03 08:00', 48) && !addedWithinHours('2026/10/01 08:00', '2026/10/01 09:00', 0));
 }
@@ -6992,4 +7599,648 @@ async function salesKeepWriteChecks(): Promise<void> {
   check('SALES_KEEP_HOURS=0 なら10時間後でも今までどおり消す', off.deleted, JSON.stringify(off));
   const gone = await run(10, undefined, []);
   check('要員が営業中でなくなった行は10時間後でも消す', gone.deleted, JSON.stringify(gone));
+}
+
+
+// ===== 外部マッチ（試行）: 転売不可の除外・組の選び方・優先度 =====
+function fillAgentChecks(): void {
+  section('試運転: 営業元の補い（fillAgent）');
+  const idx = buildAgentIndex([
+    { from: '架空 太郎 <taro@sample-corp.example>', items: [{ agentCompany: '架空商事', agentContact: '架空 太郎', agentEmail: 'taro@sample-corp.example' }] },
+    { from: 'taro@sample-corp.example', items: [{ agentCompany: '', agentContact: '', agentEmail: '' }] },
+    { from: 'hanako@sample-corp.example', items: [{ agentCompany: '', agentContact: '', agentEmail: '' }] },
+  ]);
+  const a = fillAgent({ agentCompany: '', agentContact: '', agentEmail: '' }, '架空 太郎 <Taro@Sample-Corp.example>', idx);
+  check('空の agentEmail が from（名前付き）から入る', a.agentEmail === 'taro@sample-corp.example', JSON.stringify(a));
+  check('同じアドレスの別の案件から会社と担当者が入る', a.agentCompany === '架空商事' && a.agentContact === '架空 太郎', JSON.stringify(a));
+  const b = fillAgent({ agentCompany: '', agentContact: '', agentEmail: '' }, 'hanako@sample-corp.example', idx);
+  check('同じドメインからは会社だけが入る（担当者は空）', b.agentCompany === '架空商事' && b.agentContact === '' && b.agentEmail === 'hanako@sample-corp.example', JSON.stringify(b));
+  const c = fillAgent({ agentCompany: '別会社', agentContact: '別 人', agentEmail: 'x@other.example' }, 'taro@sample-corp.example', idx);
+  check('値が入っているものは変えない', c.agentCompany === '別会社' && c.agentContact === '別 人' && c.agentEmail === 'x@other.example', JSON.stringify(c));
+}
+
+function externalMatchChecks(): void {
+  section('外部マッチ: 商流・再委託の制限の検知（hasResaleRestriction）');
+  const restricted = ['再委託不可', '再委託は不可', '再々委託禁止', '貴社まで', '貴社社員まで', '貴社正社員まで', '貴社所属まで', '弊社社員まで', '御社まで',
+    'プロパーのみ', '正社員のみ', 'エンド直のみ', '1社先まで不可', '２社先不可', '商流制限あり', '商流：貴社社員まで', '転売不可', '二次請け不可', '貴社社員様まで',
+    '商流：貴社社員（契約社員可）まで', '御社社員や個人事業主まで', '貴社社員・個人事業主まで', '貴社正社員、フリーランスまで', '貴社社員及び個人事業主まで', '貴社正社員(契約社員含む)まで', '弊社社員（契約社員含む）まで'];
+  for (const t of restricted) check(`制限あり: 「${t}」`, hasResaleRestriction(t));
+  const open = ['', '1社先まで', '貴社1社先まで', '貴社 1社先まで', '再委託可', '商流制限なし', '商流制限：なし', '【商流制限】なし(浅い商流の方を優先)', '貴社のご提案をお待ちしております', 'Java 5年以上 週5日出社', 'ご連絡は弊社までお願いします', '弊社までご返信ください', 'ご連絡は弊社まで', '1社先まで', '貴社1社先まで', '【商流制限】なし', '個人事業主まで可（1社先まで）'];
+  for (const t of open) check(`制限なし: 「${t}」`, !hasResaleRestriction(t));
+  check('案件は題名・商流・詳細のどれかに制限があれば外す', projectBlocksResale({ title: 'Java案件', businessFlow: '', detail: '【条件】再委託不可' }) &&
+    projectBlocksResale({ title: 'x', businessFlow: '貴社社員まで' }) && !projectBlocksResale({ title: 'x', businessFlow: '1社先まで', detail: 'Java' }));
+  check('要員は商流の欄と本文のどちらの制限でも外す', engineerBlocksResale({ businessFlow: 'プロパーのみ' }, '') && engineerBlocksResale({ businessFlow: '' }, '貴社所属まで') &&
+    !engineerBlocksResale({ businessFlow: '' }, '1社先まで可'));
+
+  for (const t of ['契約形態：派遣契約', '派遣契約前提', '派遣（労使協定方式に基づく契約のみ）', '※派遣案件です', '紹介予定派遣'])
+    check(`派遣案件は外す: 「${t}」`, projectBlocksResale({ title: 'x', detail: t }) && projectIsDispatch({ detail: t }));
+  for (const t of ['派遣ではありません', '準委任（派遣不可）', '客先常駐（準委任）', '派遣元', '人材派遣会社様からのご紹介も可', '契約形態：準委任（派遣不可）', '派遣契約ではありません'])
+    check(`派遣でない案件は外さない: 「${t}」`, !projectBlocksResale({ title: 'x', detail: t }));
+  for (const t of ['御社要員まで（商流）', '貴社所属の技術者まで', '貴社エンジニアのみ', '貴社人材まで']) check(`制限あり（要員・人材・技術者・エンジニア）: 「${t}」`, hasResaleRestriction(t));
+
+  section('外部マッチ: 商流の段数の照合（projectAllowedDepth / engineerDepth）');
+  check('案件の許す段数を読む', projectAllowedDepth({ businessFlow: '一社先まで' }) === 1 && projectAllowedDepth({ businessFlow: '貴社1社先まで' }) === 1 && projectAllowedDepth({ businessFlow: '2社先まで' }) === 2 &&
+    projectAllowedDepth({ businessFlow: '貴社BPの場合は支援費を相談' }) === null && projectAllowedDepth({ detail: 'Java' }) === null);
+  check('要員の段数を読む', engineerDepth({ businessFlow: '弊社1社先正社員' }, '') === 2 && engineerDepth({ businessFlow: 'BP' }, '') === 2 && engineerDepth({ businessFlow: '弊社社員' }, '') === 1 &&
+    engineerDepth({ businessFlow: '2社先' }, '') === 3 && engineerDepth({ businessFlow: '' }, '') === null);
+  const dsel = (pf: string, ef: string) => {
+    const r = selectExternalPairs({ now: new Date(), existingIds: new Set(), addedToday: 0, perRun: 8, dailyCap: 30,
+      projects: [project({ id: 'dp', title: '案件dp', requiredSkills: ['Java'], rateMax: 80, agentEmail: 's@partner-dp.example', businessFlow: pf })],
+      engineers: [engineer(['Java'], { id: 'eng_de', desiredRate: 60, agentEmail: 's@vendor-de.example', agentCompany: '要員元de', businessFlow: ef })] });
+    return r;
+  };
+  for (const [pf, ef] of [['一社先まで', '弊社1社先正社員'], ['貴社1社先まで', 'BP'], ['1社先まで', '1社先個人事業主']] as const) {
+    const r = dsel(pf, ef);
+    check(`段数超過は外す: 「${pf}」×「${ef}」`, r.pairs.length === 0 && r.stats.depthExceeded === 1, JSON.stringify(r.stats));
+  }
+  for (const [pf, ef] of [['一社先まで', '弊社社員'], ['2社先まで', '弊社1社先'], ['一社先まで', ''], ['', '弊社1社先'], ['1社先は支援費の相談', '弊社1社先']] as const) {
+    const r = dsel(pf, ef);
+    check(`段数が収まる・不明なら外さない: 「${pf}」×「${ef}」`, r.pairs.length === 1 && r.stats.depthExceeded === 0, JSON.stringify(r.stats));
+  }
+
+  for (const t of ['所属：御社雇用の方', '御社雇用の方のみ', '貴社雇用者に限る', '商流：貴社雇用の方', '御社雇用の社員および個人事業主まで'])
+    check(`御社雇用の制限は外す: 「${t}」`, projectBlocksResale({ title: 'x', detail: t }));
+  for (const t of ['所属：不問', '商流：貴社1社先まで', '雇用形態は問いません', '貴社のご提案をお待ちしております'])
+    check(`御社雇用の語が無い案件は外さない: 「${t}」`, !projectBlocksResale({ title: 'x', detail: t }));
+  const emp1 = '商流：貴社1社先の社員または貴社直個人まで';
+  check('「1社先の社員または貴社直個人まで」は制限でなく段数1・社員のみと読む', !projectBlocksResale({ title: 'x', businessFlow: emp1 }) && projectAllowedDepth({ businessFlow: emp1 }) === 1 &&
+    projectAllowsOnlyEmployeeAtDepth1({ businessFlow: emp1 }) && !projectAllowsOnlyEmployeeAtDepth1({ businessFlow: '貴社1社先まで' }));
+  // 商流の書き方の追加（1社先は社員だけ・貴社の直接の人だけ・貴社まで）
+  const emp1b = '商流：貴社1社先社員、または貴社個人事業主まで';
+  check('「貴社1社先社員、または貴社個人事業主まで」は段数1・社員のみ（制限でなく）', !projectBlocksResale({ title: 'x', businessFlow: emp1b }) && projectAllowedDepth({ businessFlow: emp1b }) === 1 && projectAllowsOnlyEmployeeAtDepth1({ businessFlow: emp1b }));
+  for (const ef of ['弊社個人事業主', '1社先個人事業主', '一社先個人事業主']) {
+    const r = dsel(emp1b, ef);
+    check(`1社先社員のみ（「の」なし）は他社の個人事業主を外す: 「${ef}」`, r.pairs.length === 0 && r.stats.depthExceeded === 1, JSON.stringify(r.stats));
+  }
+  for (const ef of ['弊社正社員', '弊社社員']) {
+    const r = dsel(emp1b, ef);
+    check(`1社先社員のみ（「の」なし）でも他社の社員は外さない: 「${ef}」`, r.pairs.length === 1 && r.stats.depthExceeded === 0, JSON.stringify(r.stats));
+  }
+  check('要員の所属「一社先正社員」は段数2・社員、「一社先個人事業主」は個人',
+    engineerDepth({ businessFlow: '一社先正社員' }, '') === 2 && !engineerIsIndividual({ businessFlow: '一社先正社員' }, '') &&
+    engineerIsIndividual({ businessFlow: '一社先個人事業主' }, '') && engineerIsIndividual({ businessFlow: '1社先個人事業主' }, ''));
+  const ownOnly = ['貴社社員様・貴社個人事業主様まで', '貴社社員・個人事業主まで', '貴社所属の個人事業主まで', '御社所属【個人事業主】まで（社員不可）',
+    '貴社所属の個人事業主まで 1社先は不可', '貴社迄', '商流：貴社まで', '貴社プロパー様', '貴社プロパーのみ', '貴社正社員希望', '御社所属【正社員】まで'];
+  for (const t of ownOnly) check(`こちらの直接の人だけ（他社の要員は外す）: 「${t}」`, projectBlocksResale({ title: 'x', businessFlow: t }));
+  for (const t of ['貴社所属の個人事業主まで（1社先は支援費対応）', '御社所属【個人事業主】まで 1社先要員は支援費', '貴社1社先まで', '貴社から1社先まで', '商流制限：無し', '制限なし',
+    '貴社まで直接ご提案ください', '貴社までご連絡ください', '貴社までお問い合わせください', '貴社までご返信願います', '他社正社員も可'])
+    check(`制限でない・許可つき: 「${t}」`, !projectBlocksResale({ title: 'x', businessFlow: t }));
+  check('貴社迄・貴社まで単独は段数0', projectAllowedDepth({ businessFlow: '貴社迄' }) === 0 && projectAllowedDepth({ businessFlow: '貴社1社先まで' }) === 1 && projectAllowedDepth({ businessFlow: '貴社まで直接ご提案ください' }) === null);
+  const own2 = selectExternalPairs({ now: new Date(), existingIds: new Set(), addedToday: 0, perRun: 8, dailyCap: 30,
+    projects: [project({ id: 'dq', title: '案件dq', requiredSkills: ['Java'], rateMax: 80, agentEmail: 's@partner-dq.example', businessFlow: '貴社所属の個人事業主まで' })],
+    engineers: [engineer(['Java'], { id: 'eng_dq', desiredRate: 60, agentEmail: 's@vendor-dq.example', agentCompany: '要員元dq', businessFlow: '弊社個人事業主' })] });
+  check('こちらの直接の人だけの案件は外部マッチに出さず restrictedProjects に数える', own2.pairs.length === 0 && own2.stats.restrictedProjects === 1, JSON.stringify(own2.stats));
+  check('要員の個人事業主の判定', engineerIsIndividual({ businessFlow: '弊社直個人事業主' }, '') && engineerIsIndividual({ businessFlow: '' }, '所属：個人事業主') && !engineerIsIndividual({ businessFlow: '弊社正社員' }, '所属：1社先の正社員'));
+  for (const ef of ['弊社直個人事業主', '弊社登録個人事業主']) {
+    const r = dsel(emp1, ef);
+    check(`1社先の社員のみの案件は他社の個人事業主を外す: 「${ef}」`, r.pairs.length === 0 && r.stats.depthExceeded === 1, JSON.stringify(r.stats));
+  }
+  for (const ef of ['弊社正社員', '弊社社員']) {
+    const r = dsel(emp1, ef);
+    check(`1社先の社員のみの案件でも他社の社員は外さない: 「${ef}」`, r.pairs.length === 1 && r.stats.depthExceeded === 0, JSON.stringify(r.stats));
+  }
+
+  section('外部マッチ: 組の選び方（selectExternalPairs）');
+  const now = new Date();
+  const base = { now, existingIds: new Set<string>(), addedToday: 0, perRun: 8, dailyCap: 30 };
+  const pj = (id: string, over: Partial<Project> = {}) => project({ id, title: `案件${id}`, requiredSkills: ['Java'], rateMax: 80, agentEmail: `s_${id}@partner-${id}.example`, ...over });
+  const en = (id: string, over: Partial<Engineer> = {}) => engineer(['Java'], { id: `eng_${id}`, desiredRate: 60, agentEmail: `s_${id}@vendor-${id}.example`, agentCompany: `要員元${id}`, ...over });
+  const ids = (r: ReturnType<typeof selectExternalPairs>) => r.pairs.map((p) => extPairId(p.engineer.id, p.project.id)).sort();
+  const one = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [en('e1')] });
+  check('合う組が1つ選ばれる', one.pairs.length === 1 && one.stats.selected === 1 && ids(one)[0] === 'ext_eng_e1_p1', JSON.stringify(one.stats));
+  const resaleP = selectExternalPairs({ ...base, projects: [pj('p1', { businessFlow: '再委託不可' }), pj('p2', { businessFlow: '1社先まで' })], engineers: [en('e1')] });
+  check('転売不可の案件は外し、「1社先まで」の案件は残す', ids(resaleP).join() === 'ext_eng_e1_p2' && resaleP.stats.restrictedProjects === 1, JSON.stringify(resaleP.stats));
+  const resaleE = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [en('e1', { businessFlow: '貴社社員まで' }), en('e2')] });
+  check('転売不可の要員は外す', ids(resaleE).join() === 'ext_eng_e2_p1' && resaleE.stats.restrictedEngineers === 1, JSON.stringify(resaleE.stats));
+  const mailBlocked = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [en('e1'), en('e2')], mailTextOf: (e) => (e.id === 'eng_e1' ? '弊社社員まで' : '') });
+  check('要員メール本文の制限でも外す', ids(mailBlocked).join() === 'ext_eng_e2_p1');
+  const same = selectExternalPairs({ ...base, projects: [pj('p1', { agentEmail: 'x@same-co.example' })], engineers: [en('e1', { agentEmail: 'y@same-co.example' })] });
+  check('同じ営業元の組は外す', same.pairs.length === 0 && same.stats.sameAgent === 1, JSON.stringify(same.stats));
+  const sp = (id: string, over: Partial<Engineer> = {}) => en(id, { displayName: 'K.S.', age: 35, desiredRate: 60, nearestStation: '架空駅', agentEmail: `a_${id}@dup-co.example`, receivedAt: new Date(now.getTime() - 3600000), ...over });
+  const dupSel = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [sp('e1'), sp('e2', { receivedAt: new Date(now.getTime() - 60000) })] });
+  check('同じ人（同じドメイン・イニシャル・年齢・単価・最寄駅）は受信が新しい1人だけ残す', ids(dupSel).join() === 'ext_eng_e2_p1' && dupSel.stats.samePerson === 1, JSON.stringify(dupSel.stats));
+  const notDup = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [sp('e1'), sp('e2', { age: 36 })] });
+  check('年齢が違えば別の人として両方残す', notDup.stats.samePerson === 0 && notDup.pairs.length === 2, JSON.stringify(notDup.stats));
+  const emptyField = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [sp('e1', { nearestStation: '', residence: '' }), sp('e2', { nearestStation: '', residence: '' })] });
+  check('最寄駅も居住地も両方空なら場所は比べず同じ人', emptyField.stats.samePerson === 1, JSON.stringify(emptyField.stats));
+  const oneEmpty = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [sp('e1', { nearestStation: '', residence: '' }), sp('e2', { receivedAt: new Date(now.getTime() - 60000) })] });
+  check('片方の駅が空でも同じ人（新しい1人を残す）', ids(oneEmpty).join() === 'ext_eng_e2_p1' && oneEmpty.stats.samePerson === 1, JSON.stringify(oneEmpty.stats));
+  const diffRate = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [sp('e1'), sp('e2', { desiredRate: 65 })] });
+  check('希望単価が違えば別の人', diffRate.stats.samePerson === 0 && diffRate.pairs.length === 2, JSON.stringify(diffRate.stats));
+  const diffStation = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [sp('e1'), sp('e2', { nearestStation: '別の架空駅' })] });
+  check('駅が両方あって違えば別の人', diffStation.stats.samePerson === 0, JSON.stringify(diffStation.stats));
+  const initialsNorm = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [sp('e1', { displayName: 'Ｋ．Ｓ．' }), sp('e2', { displayName: 'k.s', receivedAt: new Date(now.getTime() - 60000) })] });
+  check('イニシャルは全角・小文字の違いを吸収して比べる', initialsNorm.stats.samePerson === 1, JSON.stringify(initialsNorm.stats));
+  const inj = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [en('e1', { injectionSuspected: true })] });
+  check('指示混入の疑いのある要員は外す', inj.pairs.length === 0);
+  const late = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [en('e1', { availableFrom: new Date(now.getTime() + 60 * 86400000).toISOString() }), en('e2', { availableFrom: new Date(now.getTime() + 10 * 86400000).toISOString() })] });
+  check('稼働開始が1か月より先の要員は外す', ids(late).join() === 'ext_eng_e2_p1');
+  const many = selectExternalPairs({ ...base, projects: [pj('p1'), pj('p2'), pj('p3')], engineers: [en('e1')] });
+  check('1人の要員は2件まで', many.pairs.length === 2, String(many.pairs.length));
+  const manyE = selectExternalPairs({ ...base, projects: [pj('p1')], engineers: [en('e1'), en('e2'), en('e3')] });
+  check('1件の案件は2人まで', manyE.pairs.length === 2, String(manyE.pairs.length));
+  const grid = { ...base, projects: ['1', '2', '3', '4', '5', '6'].map((i) => pj(`p${i}`)), engineers: ['1', '2', '3', '4', '5', '6'].map((i) => en(`e${i}`)) };
+  check('1回の上限（perRun）で打ち切る', selectExternalPairs({ ...grid, perRun: 3 }).pairs.length === 3);
+  check('1日の上限から今日の分を引く（30−28＝2）', selectExternalPairs({ ...grid, perRun: 8, dailyCap: 30, addedToday: 28 }).pairs.length === 2);
+  check('1日の上限に達していれば0件', selectExternalPairs({ ...grid, addedToday: 30 }).pairs.length === 0);
+  const full = selectExternalPairs({ ...grid });
+  const skip = new Set([ids(full)[0]]);
+  const rest = selectExternalPairs({ ...grid, existingIds: skip });
+  check('すでにある組の ID は選ばない', !ids(rest).includes(ids(full)[0]) && rest.stats.candidates === full.stats.candidates - 1, JSON.stringify(rest.stats));
+  const jt = (t: string, eid = 'eng_e1') => new Set([`${eid}|${extTitleKey(t)}`]);
+  const jBase = { ...base, projects: [pj('p1', { title: '【架空】Java 開発案件／基盤' })], engineers: [en('e1')] };
+  const jHit = selectExternalPairs({ ...jBase, judgedTitleKeys: jt('[架空]Ｊａｖａ開発案件・基盤！') });
+  check('前の回に判定した同じ要員×同じ案件名（記号・空白・全角半角の違いだけ）は選ばない', jHit.pairs.length === 0 && jHit.stats.judgedBefore === 1, JSON.stringify(jHit.stats));
+  const jOther = selectExternalPairs({ ...jBase, judgedTitleKeys: jt('【架空】Java 開発案件／基盤', 'eng_e2') });
+  check('別の要員なら選ぶ', jOther.pairs.length === 1 && jOther.stats.judgedBefore === 0);
+  const jNone = selectExternalPairs(jBase);
+  check('judgedTitleKeys 未指定なら今までどおり（judgedBefore=0）', jNone.pairs.length === 1 && jNone.stats.judgedBefore === 0);
+  const sheetPT = [{ person: extPersonKey('G.W.', 's@vendor-x.example'), title: extTitleKey('【架空】Java 基盤案件') }];
+  const gwq = (over: Partial<Engineer> = {}) => en('g1', { displayName: 'G.W.Q.', agentEmail: 'n@vendor-x.example', ...over });
+  const gProj = [pj('p1', { title: '[架空]Java　基盤案件' })];
+  const sg = selectExternalPairs({ ...base, projects: gProj, engineers: [gwq()], sheetPersonTitles: sheetPT });
+  check('シートにある「G.W.」×案件の、新しい要員「G.W.Q.」（同じドメイン）×同じ案件名（記号違い）は外す', sg.pairs.length === 0 && sg.stats.onSheetSamePerson === 1, JSON.stringify(sg.stats));
+  const sgDom = selectExternalPairs({ ...base, projects: gProj, engineers: [gwq({ agentEmail: 'n@other.example' })], sheetPersonTitles: sheetPT });
+  check('ドメインが違えば外さない', sgDom.pairs.length === 1 && sgDom.stats.onSheetSamePerson === 0, JSON.stringify(sgDom.stats));
+  const sgTitle = selectExternalPairs({ ...base, projects: [pj('p1', { title: '別の架空案件' })], engineers: [gwq()], sheetPersonTitles: sheetPT });
+  check('案件名が違えば外さない', sgTitle.pairs.length === 1 && sgTitle.stats.onSheetSamePerson === 0, JSON.stringify(sgTitle.stats));
+  const sgUnk = selectExternalPairs({ ...base, projects: gProj, engineers: [gwq({ displayName: '（イニシャル不明）' })], sheetPersonTitles: [{ person: extPersonKey('（イニシャル不明）', 's@vendor-x.example'), title: extTitleKey('[架空]Java　基盤案件') }] });
+  check('イニシャル不明は照合しない（人のキーは空）', extPersonKey('（イニシャル不明）', 'a@b.example') === '' && sgUnk.pairs.length === 1 && sgUnk.stats.onSheetSamePerson === 0, JSON.stringify(sgUnk.stats));
+  check('samePersonKey: 接頭辞は2文字以上のときだけ同じ人', samePersonKey('GW|a.example', 'GWQ|a.example') && !samePersonKey('G|a.example', 'GWQ|a.example') && !samePersonKey('GW|a.example', 'GWQ|b.example') && !samePersonKey('', 'GW|a.example'));
+  const inRun = selectExternalPairs({ ...base, projects: gProj, engineers: [gwq({ id: 'eng_g1', displayName: 'G.W.', desiredRate: 60 }), gwq({ id: 'eng_g2', displayName: 'G.W.Q.', desiredRate: 60 })] });
+  check('同じ回で同じ人（G.W. と G.W.Q.）が別の要員IDで同じ案件と2行になる組は1つ残す', inRun.pairs.length === 1 && inRun.stats.samePersonInRun === 1, JSON.stringify(inRun.stats));
+  const pre = (_: Engineer, p: Project) => (p.id === 'p1' ? ('rateGap' as const) : null);
+  const preHit = selectExternalPairs({ ...base, projects: [pj('p1'), pj('p2')], engineers: [en('e1')], preScreen: pre });
+  check('preScreen が当たった組は選ばず、規則ごとに preScreened に数える', ids(preHit).join() === 'ext_eng_e1_p2' && preHit.stats.preScreened.rateGap === 1 && Object.keys(preHit.stats.preScreened).length === 1, JSON.stringify(preHit.stats));
+  const preFill = selectExternalPairs({ ...base, projects: [pj('p1'), pj('p2')], engineers: [en('e1')], perEngineer: 1, preScreen: pre });
+  check('preScreen で外した組の枠には別の案件が入る', ids(preFill).join() === 'ext_eng_e1_p2', JSON.stringify(preFill.stats));
+  const preNone = selectExternalPairs({ ...base, projects: [pj('p1'), pj('p2')], engineers: [en('e1')] });
+  check('preScreen を渡さなければ今までどおり（preScreened は空）', preNone.pairs.length === 2 && Object.keys(preNone.stats.preScreened).length === 0, JSON.stringify(preNone.stats));
+  check('既定の上限は 16・60・7日', withEnv({ EXT_PER_RUN: undefined, EXT_DAILY_CAP: undefined, EXT_ENGINEER_LOOKBACK_DAYS: undefined }, () => extPerRun() === 16 && extDailyCap() === 60 && extEngineerLookbackDays() === 7));
+
+  section('外部マッチ: 高単価×必須の弱い組（isHighRateWeakJudgment）');
+  const jc = (status: 'met' | 'close', extra: Record<string, unknown> = {}) => ({ checks: [{ requirement: 'Java', kind: '必須', status, ...extra }], inexperiencedOk: false }) as unknown as Parameters<typeof isHighRateWeakJudgment>[0];
+  check('+15万・必須△ → 落とす', isHighRateWeakJudgment(jc('close'), 15, 15));
+  check('+15万・年数不足 → 落とす', isHighRateWeakJudgment(jc('met', { shortYears: 1 }), 20, 15));
+  check('+14万・必須△ → 落とさない', !isHighRateWeakJudgment(jc('close'), 14, 15));
+  check('必須がすべて○なら落とさない', !isHighRateWeakJudgment(jc('met'), 30, 15));
+  check('0 で無効・差が読めない・IT 未経験×未経験可は落とさない', !isHighRateWeakJudgment(jc('close'), 30, 0) && !isHighRateWeakJudgment(jc('close'), null, 15) &&
+    !isHighRateWeakJudgment({ ...jc('close'), inexperiencedOk: true } as Parameters<typeof isHighRateWeakJudgment>[0], 30, 15));
+
+  section('外部マッチ: 決まりごとの除外（externalHardMismatch）');
+  const hm = (eOver: Partial<Engineer>, mail: string, pOver: Partial<Project>) => externalHardMismatch(engineer(['Java'], eOver), mail, project({ title: '案件', businessFlow: '', ...pOver }));
+  const rulesOf = (eOver: Partial<Engineer>, mail: string, pOver: Partial<Project>) => externalHardMismatches(engineer(['Java'], eOver), mail, project({ title: '案件', businessFlow: '', ...pOver })).map((m) => m.rule);
+  for (const t of ['外国籍不可', '外国籍NG', '外国籍×', '外国籍：検討不可', '日本国籍のみ', '外国籍の方は不可']) {
+    check(`国籍: 「${t}」×「シリア籍」→ 外す`, hm({}, '国籍：シリア籍', { businessFlow: t }).length === 1);
+  }
+  check('国籍: 「中国籍」「ベトナム籍」「外国籍（日本語N1）」も外国籍', ['中国籍', 'ベトナム籍', '外国籍（日本語N1）', '国籍：インド'].every((t) => hm({}, t, { businessFlow: '外国籍不可' }).length === 1));
+  check('国籍: 国籍が不明なら外さない', hm({}, '経験10年 Java', { businessFlow: '外国籍不可' }).length === 0);
+  check('国籍: 日本国籍・在籍は外国籍ではない', hm({}, '国籍：日本 / 現在A社在籍', { businessFlow: '外国籍不可' }).length === 0);
+  check('国籍: 案件が外国籍可なら外さない', hm({}, '中国籍', { businessFlow: '外国籍可' }).length === 0 && hm({}, '中国籍', { businessFlow: '外国籍：可' }).length === 0);
+  check('稼働: 「0.1人月〜最大0.5人月(1人月の案件と並行)」は短時間とみなす', rulesOf({ utilization: '随時（0.1人月〜最大0.5人月(1人月の案件と並行)）' }, '', { detail: '週5日稼働' }).includes('utilization'));
+  check('リモート: 「フルリモート(初日の出社可)」×「週3日出社」→ 外す', rulesOf({}, '希望: フルリモート(初日の出社可)', { detail: '飯田橋（週3日出社・週2日リモート）', remote: 'partial' }).includes('remote'));
+  check('リモート: 案件の「フルリモート不可」はリモート可と読まない', rulesOf({}, 'フルリモート必須', { detail: 'フルリモート不可。週3日出社' }).includes('remote'));
+  check('稼働: 「0.1〜0.5人月」×「週5日稼働」→ 外す', rulesOf({ utilization: '0.1〜0.5人月' }, '', { detail: '週5日稼働' }).join() === 'utilization');
+  check('稼働: 50%・週3日・週2〜3日・副業も外す', ['50%', '週3日', '週2〜3日', '副業（並行案件あり）'].every((u) => rulesOf({ utilization: u }, '', { detail: '稼働率100%' }).includes('utilization')));
+  check('稼働: 常時稼働の要員は外さない', hm({ utilization: '1.0人月' }, '', { detail: '週5日稼働' }).length === 0 && hm({ utilization: '100%' }, '', { detail: '週5日稼働' }).length === 0 && hm({ utilization: '' }, '', { detail: '週5日稼働' }).length === 0);
+  check('稼働: 案件が週3・稼働率の減を許すなら外さない', hm({ utilization: '週3日' }, '', { detail: '週3日〜稼働可' }).length === 0 && hm({ utilization: '50%' }, '', { detail: '稼働率：応相談' }).length === 0);
+  check('稼働: 出社の日数（週3日出社）は稼働率と読まない', hm({ utilization: '' }, '週3日出社可', { detail: '週5日稼働' }).length === 0);
+  check('リモート: 「フルリモート希望（初日のみ出社可）」×「週3日出社」→ 外す', rulesOf({}, 'フルリモート希望（初日のみ出社可）', { detail: '週3日出社' }).join() === 'remote');
+  check('リモート: フルリモート必須・出社不可×常駐・出社必須・remote=none → 外す', [['フルリモート必須', { detail: '常駐' }], ['出社不可', { detail: '出社必須' }], ['リモートのみ', { remote: 'none' as const }]]
+    .every(([m, p]) => rulesOf({}, m as string, p as Partial<Project>).includes('remote')));
+  check('リモート: ×「基本リモート」「フルリモート」「月1出社」→ 外さない', ['基本リモート', 'フルリモート', '月1回出社程度'].every((t) => hm({}, 'フルリモート必須', { detail: t, remote: 'partial' }).length === 0));
+  check('リモート: 要員がリモートを必須としなければ外さない', hm({}, 'リモート希望', { detail: '週3日出社' }).length === 0);
+  check('年齢: 45歳×「40代まで」→ 外さない・50歳 → 外す', hm({ age: 45 }, '', { businessFlow: '40代まで' }).length === 0 && rulesOf({ age: 50 }, '', { businessFlow: '40代まで' }).join() === 'age');
+  check('年齢: 「45歳まで」「年齢：〜39歳」の上限・年齢不明は外さない', rulesOf({ age: 46 }, '', { detail: '45歳まで' }).join() === 'age' && rulesOf({ age: 40 }, '', { detail: '年齢：〜39歳' }).join() === 'age' &&
+    hm({ age: null }, '', { businessFlow: '40代まで' }).length === 0 && hm({ age: 60 }, '', { businessFlow: '' }).length === 0);
+  check('在宅: 「ハイブリッド以上希望」×「フル出社」「在宅勤務なし」「リモート不可」「完全常駐」→ 外す', ['フル出社', '在宅勤務なし', 'リモート不可', '完全常駐'].every((t) => rulesOf({}, 'ハイブリッド以上希望', { detail: t }).join() === 'hybrid'));
+  check('在宅: 「リモート併用希望」「一部リモート希望」「週2日以上リモート希望」も外す', ['リモート併用希望', '一部リモート希望', '週2日以上リモート希望'].every((t) => rulesOf({}, t, { detail: 'フル出社' }).join() === 'hybrid'));
+  check('在宅: 案件がリモート不可(remote=none)でも外す', rulesOf({}, 'ハイブリッド以上希望', { remote: 'none' }).join() === 'hybrid');
+  check('在宅: 任意の言い方・案件が在宅あり・不明は外さない', hm({}, 'リモート併用希望（出社も可）', { detail: 'フル出社' }).length === 0 && hm({}, 'できれば一部リモート希望', { detail: 'フル出社' }).length === 0 &&
+    hm({}, 'ハイブリッド以上希望', { detail: '週3日出社・週2日リモート' }).length === 0 && hm({}, 'ハイブリッド以上希望', { detail: 'フルリモート不可。週2日在宅可' }).length === 0 &&
+    hm({}, 'ハイブリッド以上希望', { detail: '勤務地：架空市' }).length === 0);
+  check('勤務地: 愛知の出社案件 × 東京在住 → 外す', rulesOf({ prefecture: '東京都' }, '', { location: '愛知県名古屋市（丸の内駅）', prefecture: '愛知県', detail: '週5日出社' }).join() === 'area');
+  check('勤務地: 大阪の常駐 × 神奈川在住 → 外す', rulesOf({ prefecture: '神奈川県' }, '', { location: '大阪府大阪市', prefecture: '大阪府', detail: '常駐', remote: 'none' }).join() === 'area');
+  check('勤務地: 東京の出社 × 埼玉在住（同じ首都圏）→ 外さない', rulesOf({ prefecture: '埼玉県' }, '', { location: '東京都千代田区', prefecture: '東京都', detail: '週5日出社' }).length === 0);
+  check('勤務地: 愛知のフルリモート × 東京在住 → 外さない', rulesOf({ prefecture: '東京都' }, '', { location: '愛知県名古屋市', prefecture: '愛知県', remote: 'full' }).length === 0 &&
+    rulesOf({ prefecture: '東京都' }, '', { location: '愛知県名古屋市', prefecture: '愛知県', detail: 'フルリモート' }).length === 0);
+  check('勤務地: 案件の勤務地が不明・要員の住まいが不明 → 外さない', rulesOf({ prefecture: '東京都' }, '', { location: '', prefecture: null, detail: '週5日出社' }).length === 0 &&
+    rulesOf({ prefecture: null, residence: '' }, '', { location: '愛知県名古屋市', prefecture: '愛知県', detail: '週5日出社' }).length === 0);
+  check('勤務地: prefecture 欄が空でも、住まい「東京都 ひばりヶ丘駅」×勤務地「丸の内駅（愛知）」の出社案件は外す',
+    rulesOf({ prefecture: null, residence: '東京都 ひばりヶ丘駅' }, '', { location: '丸の内駅（愛知）', prefecture: null, remote: 'partial', detail: '週3日出社' }).join() === 'area');
+  check('勤務地: 勤務地「丸の内駅（愛知）」でもフルリモート案件は外さない',
+    rulesOf({ prefecture: null, residence: '東京都 ひばりヶ丘駅' }, '', { location: '丸の内駅（愛知）', prefecture: null, remote: 'full' }).length === 0);
+  check('都道府県: 明示された県名を駅名より優先（丸の内駅（愛知）→愛知県・丸の内→東京都・名古屋市 丸の内→愛知県・東京都 ひばりヶ丘駅→東京都・大阪府 梅田→大阪府）',
+    normalizePrefecture('丸の内駅（愛知）') === '愛知県' && normalizePrefecture('丸の内') === '東京都' && normalizePrefecture('名古屋市 丸の内') === '愛知県' &&
+    normalizePrefecture('東京都 ひばりヶ丘駅') === '東京都' && normalizePrefecture('大阪府 梅田') === '大阪府',
+    ['丸の内駅（愛知）', '丸の内', '名古屋市 丸の内', '東京都 ひばりヶ丘駅', '大阪府 梅田'].map((t) => `${t}→${normalizePrefecture(t)}`).join(' / '));
+  const hardSel = selectExternalPairs({ ...base, projects: [pj('p1', { businessFlow: '外国籍不可' }), pj('p2')], engineers: [en('e1')], mailTextOf: () => '国籍：シリア籍' });
+  check('選別: 決まりごとに当たる組だけ判定に回さず、数を数える', ids(hardSel).join() === 'ext_eng_e1_p2' && hardSel.stats.hardExcluded.nationality === 1, JSON.stringify(hardSel.stats));
+
+  const highSel = selectExternalPairs({ ...base, projects: [pj('p1', { rateMax: 90 }), pj('p2', { rateMax: 70 })], engineers: [en('e1')], perEngineer: 1 });
+  check('並び: 単価差が15万未満の組を先にする（差15万以上は後ろ）', ids(highSel).join() === 'ext_eng_e1_p2', JSON.stringify(ids(highSel)));
+  const highOrd = selectExternalPairs({ ...base, projects: [pj('p1', { rateMax: 90 }), pj('p2', { rateMax: 70 })], engineers: [en('e1')], perEngineer: 2 });
+  check('並び: 後ろに回すだけで外さない', highOrd.pairs.length === 2 && highOrd.pairs[0].project.id === 'p2' && highOrd.pairs[1].project.id === 'p1', JSON.stringify(highOrd.pairs.map((p) => p.project.id)));
+  const noGap = withEnv({ PROPER_HIGH_RATE_GAP_MAN: '0' }, () => selectExternalPairs({ ...base, projects: [pj('p1', { rateMax: 90 }), pj('p2', { rateMax: 70 })], engineers: [en('e1')], perEngineer: 2 }));
+  const asIs = [...highOrd.pairs].sort(comparePairs).map((p) => p.project.id).join();
+  check('並び: 0 なら今の並び（comparePairs）のまま', noGap.pairs.map((p) => p.project.id).join() === asIs, JSON.stringify(noGap.pairs.map((p) => p.project.id)));
+
+  section('外部マッチ: 優先度と行（extPriorityOf・extRowOf・nextExtRow）');
+  const chk = (kind: '必須' | '尚可', status: 'met' | 'close' | 'unmet', shortYears?: number) => ({ kind, requirement: `${kind}要件`, quote: '', status, ...(shortYears === undefined ? {} : { shortYears }) });
+  check('提案推奨で必須が全部 met → A', extPriorityOf({ verdict: 'recommend', checks: [chk('必須', 'met'), chk('尚可', 'unmet')] })?.startsWith('A') === true);
+  check('提案推奨で必須が met と close → B', extPriorityOf({ verdict: 'recommend', checks: [chk('必須', 'met'), chk('必須', 'close')] })?.startsWith('B') === true);
+  check('必須がすべて近い経験（△）は載せない', extPriorityOf({ verdict: 'recommend', checks: [chk('必須', 'close')] }) === null && extPriorityOf({ verdict: 'conditional', checks: [chk('必須', 'close')] }) === null);
+  check('提案推奨でも必須に年数不足（met の必須も1件）→ B', extPriorityOf({ verdict: 'recommend', checks: [chk('必須', 'met'), chk('必須', 'close', 1.5)] })?.startsWith('B') === true);
+  check('必須がすべて年数不足は載せない', extPriorityOf({ verdict: 'recommend', checks: [chk('必須', 'close', 1.5)] }) === null && extPriorityOf({ verdict: 'conditional', checks: [chk('必須', 'met', 1.5)] }) === null);
+  check('必須が0件の条件付きは B のまま', extPriorityOf({ verdict: 'conditional', checks: [chk('尚可', 'met')] })?.startsWith('B') === true);
+  check('条件付き（必須に経験なし無し）→ B', extPriorityOf({ verdict: 'conditional', checks: [chk('必須', 'met')] })?.startsWith('B') === true);
+  check('必須に経験なし（×）は載せない', extPriorityOf({ verdict: 'conditional', checks: [chk('必須', 'unmet')] }) === null && extPriorityOf({ verdict: 'recommend', checks: [chk('必須', 'unmet')] }) === null);
+  check('見送りは載せない', extPriorityOf({ verdict: 'reject', checks: [] }) === null);
+  const j = { verdict: 'recommend' as const, work: '基幹の保守', met: [], gaps: [], levelFit: '経験十分', pitch: '', concerns: ['面談2回'], reviewNotes: [], checks: [chk('必須', 'met')] };
+  const e1 = en('e1', { businessFlow: '1社先まで' });
+  const row = extRowOf({ no: 3, priority: 'A 提案推奨', engineer: e1, project: pj('p1'), judgment: j, addedAt: now });
+  const col = (n: string) => row[EXT_HEADER.indexOf(n)];
+  check('行は見出しと同じ列数で、ID は ext_<要員ID>_<案件ID>・対応状況は未着手・人の入力列は空', row.length === EXT_HEADER.length && col('ID') === 'ext_eng_e1_p1' && col('対応状況') === '未着手' &&
+    col('見送り理由') === '' && col('担当営業') === '' && col('メモ') === '' && col('No') === 3 && col('差(万)') === 20, JSON.stringify(row));
+  check('確認することに懸念と要員の商流が入る', String(col('確認すること')).includes('面談2回') && String(col('確認すること')).includes('要員の商流・所属: 1社先まで'));
+  check('最終列は AE（31列）', EXT_HEADER.length === 31 && EXT_LAST_COLUMN === 'AE');
+  check('「精度チェック」「精度メモ」は「メモ」の直後で、新しい行では空', EXT_HEADER.indexOf('精度チェック') === EXT_HEADER.indexOf('メモ') + 1 && EXT_HEADER.indexOf('精度メモ') === EXT_HEADER.indexOf('メモ') + 2 &&
+    col('精度チェック') === '' && col('精度メモ') === '');
+  const header = extHeaderRow();
+  const sheet = [header, header.map((_, i) => (i === 0 ? '5' : i === EXT_HEADER.length - 1 ? 'ext_a_b' : ''))];
+  const nx = nextExtRow(sheet);
+  check('次の行は表の下・No は最大+1・既存 ID を返す', nx.row === 3 && nx.no === 6 && nx.ids.has('ext_a_b'));
+  const empty = nextExtRow([]);
+  check('タブが空なら2行目・No は 1 から', empty.row === 2 && empty.no === 1);
+}
+
+function externalScreenChecks(): void {
+  section('外部マッチ: 書き込み前の絞り込み（screenExtPair）');
+  type Over = { e?: Partial<ExtScreenInput['engineer']>; p?: Partial<ExtScreenInput['project']>; mailText?: string; checks?: Array<[string, string]>; listed?: ExtScreenInput['listed'] };
+  const run = (o: Over = {}) => screenExtPair({
+    engineer: { displayName: 'A.B.', agentCompany: '架空商事', desiredRate: 60, nearestStation: '', residence: '', ...o.e },
+    mailText: o.mailText ?? '',
+    project: { title: '架空の在庫管理システム開発', businessFlow: '', requiredSkills: ['Java'], location: '東京都', remote: 'partial', rateMax: 65, rateMin: null, detail: '架空の作業内容', ...o.p },
+    checks: (o.checks ?? [['必須', 'met']]).map(([kind, status]) => ({ requirement: 'x', kind, status, evidence: '' })) as unknown as ExtScreenInput['checks'],
+    listed: o.listed ?? [],
+  });
+  check('絞り込み: 何も当たらない組は通す', run() === null, String(run()));
+  check('絞り込み: 単価差は14万まで通し、15万以上は外す（安い側も）', run({ p: { rateMax: 74 } }) === null && run({ p: { rateMax: 75 } }) === 'rateGap' && run({ p: { rateMax: 45 } }) === 'rateGap');
+  check('絞り込み: 単価のどちらかが不明なら単価差で外さない', run({ p: { rateMax: null } }) === null && run({ e: { desiredRate: null }, p: { rateMax: 90 } }) === null);
+  check('絞り込み: 案件名が講師なら外す', run({ p: { title: '架空の研修 アシスタント講師' } }) === 'lecturer');
+  check('絞り込み: 必須の△は1つまで。尚可の△は数えない', run({ checks: [['必須', 'met'], ['必須', 'close'], ['尚可', 'close'], ['尚可', 'close']] }) === null && run({ checks: [['必須', 'close'], ['必須', 'close']] }) === 'weakRequired');
+  check('絞り込み: 本文も勤務地も無い組だけ外す（一覧ページの行だけは本文なし）',
+    run({ p: { detail: '', location: '' } }) === 'noBody' && run({ p: { detail: '一覧のページ: https://list.example/a\n', location: '' } }) === 'noBody' && run({ p: { detail: '' } }) === null && run({ p: { location: '' } }) === null);
+  const ad = { title: 'AWS・React経験者の架空PM募集', requiredSkills: ['AWS', 'React'], rateMax: null, detail: '' };
+  check('絞り込み: 必須スキルも単価も無い案件は外す（1行広告で案件名の語・英数字の技術名だけを必須に拾ったものも）',
+    run({ p: { requiredSkills: [], rateMax: null } }) === 'noTerms' && run({ p: ad }) === 'noTerms' && run({ p: { ...ad, requiredSkills: ['AWS', 'ABAP'] } }) === 'noTerms' &&
+    run({ p: { ...ad, detail: `・${ad.title}\nクラウドエンジニア / 東京都 / AWS` } }) === 'noTerms');
+  check('絞り込み: 必須スキルか単価のどちらかがあれば外さない（本文に条件の記載がある・案件名に無い必須がある）',
+    run({ p: { requiredSkills: [] } }) === null && run({ p: { ...ad, rateMax: 65 } }) === null && run({ p: { rateMax: null } }) === null &&
+    run({ p: { ...ad, detail: '必須：AWS、React' } }) === null && run({ p: { ...ad, requiredSkills: ['AWS', '基本設計'] } }) === null);
+  const women = { p: { businessFlow: '必須：女性の方（性別指定）' } };
+  check('絞り込み: 性別の指定と違えば外し、不明・両方の語があれば通す',
+    run({ ...women, mailText: '30歳 男性' }) === 'gender' && run({ ...women, mailText: '30歳 女性' }) === null && run(women) === null && run({ ...women, mailText: '男性1名、女性1名' }) === null);
+  check('requiredGenderOf: 「必須：女性の方」「女性指定」は女性、「女性の方も歓迎」「女性指定なし」は null',
+    requiredGenderOf('必須：女性の方') === '女性' && requiredGenderOf('女性指定') === '女性' && requiredGenderOf('女性の方も歓迎') === null && requiredGenderOf('必須：女性の方も可') === null && requiredGenderOf('女性指定なし') === null);
+  const far = { e: { nearestStation: '高崎駅' }, p: { location: '東京駅', remote: 'none' as const } };
+  check('絞り込み: 通勤の見込みが90分を超えれば外す。近い・フルリモートは通す', run(far) === 'commute' && run({ e: { nearestStation: '新宿駅' }, p: far.p }) === null && run({ e: far.e, p: { location: '東京駅', remote: 'full' } }) === null);
+  const listed = extListedOf([['No', '要員', '案件名'], ['1', 'B.A', '【急募】架空の在庫管理システム開発（増員）']]);
+  check('絞り込み: 同じ案件名で、イニシャルが同じか逆順の行があれば重複。案件名か人が違えば通す',
+    run({ listed }) === 'duplicate' && run({ e: { displayName: 'Ｂ．Ａ' }, listed }) === 'duplicate' && run({ e: { displayName: 'A.C.' }, listed }) === null && run({ p: { title: '架空の給与計算システム保守' }, listed }) === null && run({ e: { displayName: '' }, listed: [{ initials: '', title: '架空の在庫管理システム開発', company: '', rate: null }] }) === null);
+  const anon = { displayName: '（イニシャル不明）' };
+  const anonListed = extListedOf([['No', '要員', '要員の所属', '希望単価(万)', '案件名'], ['1', '（イニシャル不明）', '架空　商事', '６０', '架空の在庫管理システム開発']]);
+  check('絞り込み: イニシャル不明同士は、案件名・所属の会社・希望単価がそろえば重複',
+    run({ e: anon, listed: anonListed }) === 'duplicate');
+  check('絞り込み: イニシャル不明でも、単価・会社・案件名の違い、単価や会社の不明、片方だけ不明は通す',
+    run({ e: { ...anon, desiredRate: 62 }, listed: anonListed }) === null && run({ e: { ...anon, agentCompany: '架空物産' }, listed: anonListed }) === null && run({ e: { ...anon, desiredRate: null }, listed: anonListed }) === null &&
+    run({ e: { ...anon, agentCompany: '' }, listed: anonListed.map((x) => ({ ...x, company: '' })) }) === null && run({ e: anon, p: { title: '架空の給与計算システム保守' }, listed: anonListed }) === null &&
+    run({ listed: anonListed }) === null && run({ e: anon, listed: anonListed.map((x) => ({ ...x, initials: 'A.B.' })) }) === null);
+  const saved = { ...process.env };
+  try {
+    Object.assign(process.env, { EXT_MAX_RATE_GAP_MAN: '0', EXT_DROP_LECTURER: 'false', EXT_MAX_CLOSE_REQUIRED: '2', EXT_MAX_COMMUTE_MIN: '0' });
+    check('絞り込み: 設定で単価差・講師・△・通勤を緩められる', run({ p: { rateMax: 120 } }) === null && run({ p: { title: '架空の講師' } }) === null && run({ checks: [['必須', 'close'], ['必須', 'close']] }) === null && run(far) === null);
+  } finally {
+    for (const k of ['EXT_MAX_RATE_GAP_MAN', 'EXT_DROP_LECTURER', 'EXT_MAX_CLOSE_REQUIRED', 'EXT_MAX_COMMUTE_MIN']) {
+      if (saved[k] === undefined) delete process.env[k];
+      else process.env[k] = saved[k];
+    }
+  }
+}
+
+function findPeopleChecks(): void {
+  section('人を探す: 案件の条件に合う要員を選ぶ（src/ses/find/find.ts）');
+  const line = (o: Record<string, string>): string[] => FIND_HEADER.map((h) => o[h] ?? '');
+  const base = { 状況: '募集中', 案件名: '架空の保守', '必要なスキル': 'Linux、シェル', '単価の上限(万)': '70' };
+  const parsed = parseFindRequests([FIND_HEADER, line({ ...base, 受付No: '4' }), line({ ...base, 状況: '終了' }), line({ 状況: '募集中', 案件名: '架空' }), line({ ...base, '単価の上限(万)': '７０万円', '単価の下限(万)': '50' }), line({})]);
+  check('人を探す: 募集中だけを読み、受付No は最大の続き、全角の単価も読む',
+    parsed.requests.map((q) => `${q.row}:${q.no}`).join() === '2:4,5:5' && parsed.requests[1].rateMax === 70 && parsed.requests[1].rateMin === 50);
+  check('人を探す: 必須の欄が空の行は探さずお知らせだけ', parsed.notices.length === 1 && parsed.notices[0].row === 4 && parsed.notices[0].text.includes('必要なスキルと単価の上限'));
+  check('人を探す: スキルの区切り（読点・改行・中黒）。「CI/CD」は分けない', splitSkills('Linux、シェル\nCI/CD・Zabbix').join('|') === 'Linux|シェル|CI/CD|Zabbix');
+
+  const at = (h: number): Date => new Date(Date.parse('2026-10-01T00:00:00+09:00') + h * 3_600_000);
+  const eng = (o: Partial<Engineer>): Engineer => ({
+    id: 'eng_x', displayName: 'A.B.', age: 40, skills: ['Linux', 'シェル'], experienceYears: 10, desiredRate: 60, residence: '', prefecture: null, nearestStation: '新宿駅', availableDate: '即日', availableFrom: null,
+    utilization: '', remoteWish: 'unknown', agentCompany: '架空商事', agentContact: '架空太郎', agentEmail: 'a@one.example', sourceMailId: 'sesmail_1', receivedAt: at(0), status: 'available', ...o,
+  } as Engineer);
+  const q = { ...parsed.requests[0], ageMax: 50, location: '東京駅', attend: '常駐' };
+  const why = (o: Partial<Engineer>, text = '') => mismatchOf(q, eng(o), text, 90);
+  check('人を探す: 単価・年齢・通勤・在宅必須で外し、不明は通す',
+    why({}) === null && why({ desiredRate: 71 }) === 'rate' && why({ age: 51 }) === 'age' && why({ desiredRate: null, age: null }) === null && why({ nearestStation: '高崎駅' }) === 'commute' && why({}, 'フルリモート必須') === 'remote');
+  check('人を探す: フルリモート・勤務地なしなら場所で外さない', mismatchOf({ ...q, attend: 'フルリモート' }, eng({ nearestStation: '高崎駅' }), '', 90) === null && mismatchOf({ ...q, location: '' }, eng({ nearestStation: '高崎駅' }), '', 90) === null);
+  check('人を探す: 必要なスキルの半分未満しか当たらない人は外す。Java は JavaScript に当たらない',
+    scoreOf(q, eng({ skills: ['Linux'] }), '') !== null && scoreOf({ ...q, must: ['Linux', 'シェル', 'Zabbix'] }, eng({ skills: ['Linux'] }), '') === null && scoreOf({ ...q, must: ['Java'] }, eng({ skills: [] }), 'JavaScript の経験') === null);
+  check('人を探す: 単価が分からない人は同じ条件の人より後ろ', (scoreOf(q, eng({ desiredRate: null }), '') ?? 0) < (scoreOf(q, eng({}), '') ?? 0));
+  check('人を探す: 同じ人のキーはイニシャルの逆順・駅の書き方が違っても同じ、年齢が違えば別', personKeyOf(eng({})) === personKeyOf(eng({ displayName: 'Ｂ．Ａ', nearestStation: 'JR山手線新宿駅' })) && personKeyOf(eng({})) !== personKeyOf(eng({ age: 41 })));
+
+  const text = (): string => '';
+  const list = [eng({}), eng({ id: 'eng_y', receivedAt: at(5), agentEmail: 'b@two.example', agentCompany: '架空物産', desiredRate: 65 }), eng({ id: 'eng_z', displayName: 'C.D.', experienceYears: 2 }), eng({ id: 'eng_w', displayName: 'E.F.', desiredRate: 90 })];
+  const p1 = pickCandidates(q, list, text, new Set(), undefined, { limit: 10, maxCommuteMin: 90 });
+  check('人を探す: 同じ人は新しいメールの1人にまとめ、ほかの紹介元を残す', p1.first && p1.candidates.length === 2 && p1.candidates[0].engineer.id === 'eng_y' && p1.candidates[0].others[0]?.agentEmail === 'a@one.example' && p1.excluded.rate === 1);
+  const anon = pickCandidates(q, [eng({}), eng({ id: 'eng_u', displayName: '（イニシャル不明）', receivedAt: at(9), agentEmail: 'c@three.example' }), eng({ id: 'eng_v', displayName: '（イニシャル不明）', experienceYears: 3 })], text, new Set(), undefined, { limit: 10, maxCommuteMin: 90 });
+  check('人を探す: イニシャルの読めない人は、年齢・場所・経験年数が同じ人の紹介元にまとめる。経験年数が違えば別の人', anon.candidates.map((c) => c.engineer.id).sort().join() === 'eng_v,eng_x' && anon.candidates.find((c) => c.engineer.id === 'eng_x')?.others.length === 1);
+  check('人を探す: 件名・先頭のスキルに必要なスキルがある人を前にする', (scoreOf(q, eng({}), '') ?? 0) > (scoreOf(q, eng({ skills: ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'Linux', 'シェル'] }), '') ?? 0));
+  const seen = nextSeen(q, undefined, p1, 10);
+  const q2 = { ...q, lastAt: '2026/10/01 6:00' };
+  const later = [...list, eng({ id: 'eng_n', displayName: 'G.H.', receivedAt: at(7) }), eng({ id: 'eng_o', displayName: 'I.J.', receivedAt: at(1) })];
+  const p2 = pickCandidates(q2, later, text, new Set(), seen, { limit: 10, maxCommuteMin: 90 });
+  check('人を探す: 2回目からは、前の回の後に届いた、まだ読んでいない人だけ', !p2.first && p2.candidates.map((c) => c.engineer.id).join() === 'eng_n');
+  check('人を探す: 条件を書き換えたら初めから探す。結果にある人は戻さない', pickCandidates({ ...q2, rateMax: 95 }, later, text, new Set([p1.candidates[0].id]), seen, { limit: 10, maxCommuteMin: 90 }).candidates.length === 4);
+  const capped = pickCandidates(q, list, text, new Set(), undefined, { limit: 1, maxCommuteMin: 90 });
+  check('人を探す: 上限まで埋まった回は、その最下位の点より良い人だけを次から読む', capped.candidates.length === 1 && nextSeen(q, undefined, capped, 1).floor === capped.candidates[0].score && seen.floor === 0);
+
+  const rows = resultRowsOf(q, p1.candidates, [{ id: p1.candidates[0].id, grade: '△', phone: 'TEL：０９０-0000-0000' }, { id: p1.candidates[1].id, grade: '◎', reason: '架空の理由' }, { id: 'unknown', grade: '◎' }], () => 'T', at(8));
+  const col = (r: Array<string | number>, h: string) => r[FIND_RESULT_HEADER.indexOf(h)];
+  check('人を探す: 結果の行は見出しと同じ列数、おすすめ度の順、対応状況は未着手、電話は番号だけ',
+    rows.length === 2 && rows.every((r) => r.length === FIND_RESULT_HEADER.length && col(r, '対応状況') === '未着手' && col(r, '担当営業') === '') && col(rows[0], 'おすすめ度') === '◎' && col(rows[1], '営業元の電話') === '090-0000-0000');
+  check('人を探す: 勤務地と最寄駅が分かれば通勤の目安を確認することに足し、フルリモートなら足さない',
+    /^通勤の目安: 片道約\d+分$/.test(String(col(rows[0], '確認すること'))) && resultRowsOf({ ...q, attend: 'フルリモート' }, p1.candidates, [{ id: p1.candidates[0].id, grade: '◎' }], () => 'T', at(8)).every((r) => col(r, '確認すること') === ''));
+  check('人を探す: × と判定の無い人は載せない', resultRowsOf(q, p1.candidates, [{ id: p1.candidates[0].id, grade: '×' }], () => 'T', at(8)).length === 0);
+}
+
+function externalTidyChecks(): void {
+  section('外部マッチ: 片付け（planExtTidy。見送り・クローズ・放置の行を控えのタブへ）');
+  const now = '2026/10/10 12:00';
+  const old = '2026/10/07 12:00'; // ちょうど72時間前
+  const recent = '2026/10/07 13:00'; // 71時間前
+  const rowOf = (cells: Record<string, string>) => EXT_HEADER.map((n) => cells[n] ?? '');
+  const row = (key: string, cells: Record<string, string> = {}) => rowOf({ No: '1', 対応状況: '未着手', 追加日時: old, ID: `ext_eng_${key}_proj_${key}`, ...cells });
+  const plan = (rows: string[][], keep = 72) => planExtTidy([extHeaderRow(), ...rows], now, keep);
+  const reasons = (rows: string[][], keep = 72) => plan(rows, keep).archive.map((a) => a.reason).join(',');
+
+  const closed = plan([row('a', { 対応状況: '見送り', 追加日時: recent, 見送り理由: '単価が安い' }), row('b', { 対応状況: 'クローズ', 追加日時: now }), row('c', { 対応状況: '見送り' })]);
+  check('見送り・クローズは年数に関係なく控える（行番号は見出しを1行目とした昇順）', closed.archive.map((a) => `${a.row}${a.reason}`).join(',') === '2見送り,3クローズ,4見送り' && closed.kept === 0 && closed.counts['見送り'] === 2 && closed.counts['クローズ'] === 1, JSON.stringify(closed));
+  const active = plan(['提案済', '面談調整', '面談済', '成約'].map((s, i) => row(`s${i}`, { 対応状況: s })));
+  check('提案済・面談調整・面談済・成約は古くても残す', active.archive.length === 0 && active.kept === 4, JSON.stringify(active));
+  check('未着手・入力なしで72時間以上は期限切れ（空の対応状況も同じ）', reasons([row('a'), row('b', { 対応状況: '' })]) === '期限切れ,期限切れ');
+  check('71時間の行は残す', plan([row('a', { 追加日時: recent })]).archive.length === 0);
+  check('人の入力の列（見送り理由・担当営業・メモ・精度チェック・精度メモ）に何か入っていれば残す', ['見送り理由', '担当営業', 'メモ', '精度チェック', '精度メモ'].every((n) => plan([row('a', { [n]: 'x' })]).archive.length === 0));
+  check('EXT_KEEP_HOURS=0 なら期限切れにしない（見送りは控える）', reasons([row('a'), row('b', { 対応状況: '見送り' })], 0) === '見送り');
+  check('EXT_KEEP_HOURS の既定は72・0 を指定できる', withEnv({ EXT_KEEP_HOURS: undefined }, extKeepHours) === 72 && withEnv({ EXT_KEEP_HOURS: '0' }, extKeepHours) === 0);
+  check('追加日時が読めない行は残す', plan([row('a', { 追加日時: '' }), row('b', { 追加日時: '10/1ごろ' })]).archive.length === 0);
+  check('時が1桁の追加日時も読む', reasons([row('a', { 追加日時: '2026/10/01 8:27' })]) === '期限切れ');
+  check('何も入っていない行は数えない', plan([rowOf({})]).kept === 0 && plan([rowOf({})]).archive.length === 0);
+
+  const same = (key: string, cells: Record<string, string> = {}) => row(key, { 追加日時: recent, ID: `ext_eng_${key}_proj_same`, ...cells });
+  const wave = plan([
+    same('a', { 対応状況: '見送り', 見送り理由: '募集終了' }),
+    same('b'),
+    same('c', { 対応状況: '提案済' }),
+    same('d', { メモ: '確認中' }),
+    row('e', { 追加日時: recent }),
+  ]);
+  check('募集終了の波及は同じ案件の未着手・入力なしの行だけ（提案済・入力あり・別の案件は残す）', wave.archive.map((a) => `${a.row}${a.reason}`).join(',') === '2見送り,3募集終了' && wave.kept === 3, JSON.stringify(wave));
+
+  const values = archiveRowValues(row('a').slice(0, 29), '期限切れ', now);
+  check('控えの行は32列で、AF に理由と日時', values.length === 32 && EXT_ARCHIVE_HEADER.length === 32 && EXT_ARCHIVE_HEADER[31] === '控えた理由' && values[31] === `期限切れ ${now}` && values[30] === '' && EXT_ARCHIVE_TAB === '外部マッチ_控え');
+  const archive = [EXT_ARCHIVE_HEADER, archiveRowValues(row('a', { No: '40' }), '見送り', now)];
+  check('No の採番は控えの No の最大も超える', nextExtNo(6, archive) === 41 && nextExtNo(50, archive) === 50 && nextExtNo(3, []) === 3);
+}
+
+function rowNoteChecks(): void {
+  section('文の中の単価（rateFromText）');
+  const rate = (t: string) => { const r = rateFromText(t); return r ? `${r.rateMin ?? ''}~${r.rateMax ?? ''}` : ''; };
+  const RATES: Array<[string, string]> = [
+    ['単価：スキル見合い（目安60万程度）', '60~60'], ['単価: スキル見合い(目安60~65万)', '60~65'], ['単金の目安: ～45万前後', '~45'], ['単価：70万〜', '70~'],
+    ['単価：スキル見合い', ''], ['単価: スキル見合い / 精算: 140~180h', ''], ['金額：年収500万', ''], ['単価：総額240万', ''], ['単価: 0.6人月 50万', ''], ['単価: 日額3万', ''], ['予算：800万', ''], ['60万人が使うサービス', ''],
+  ];
+  for (const [t, want] of RATES) check(`「${t}」→ ${want || '読まない'}`, rate(t) === want, rate(t));
+
+  section('フルリモート希望と出社の頻度（remoteFit）');
+  const MAX: Array<[string, number | null]> = [
+    ['稼働形態：フルリモート', 0.5], ['フルリモート希望(初日出社可)', 0.5], ['フルリモート希望(初日/必要時の出社相談可能)', 0.5], ['単価:75万(相談可) フルリモートのみ対応', 0.5],
+    ['フルリモート希望（週1〜2出社可）', 2], ['フルリモート(週2.3日出社可)', 3], ['フルリモート優先', null], ['フルリモート(相談可)', null], ['フルリモート or リモート併用', null], ['出社可', null],
+  ];
+  for (const [t, want] of MAX) check(`要員「${t}」→ ${want ?? '外さない'}`, engineerMaxAttend(t, t === '出社可' ? 'unknown' : 'full') === want, String(engineerMaxAttend(t, 'full')));
+  const attend = (t: string, remote: 'partial' | 'full' | 'none' | 'unknown' = 'partial') => projectAttend({ remote }, t);
+  check('案件: 週3日出社→3・週2日リモート→3・月1回出社→0.5・頻度の無い一部出社→some・常駐→5・フルリモート→0・不明→null',
+    attend('週3日出社') === 3 && attend('週2日リモート') === 3 && attend('月1回出社') === 0.5 && attend('') === 'some' && attend('', 'none') === 5 && attend('', 'full') === 0 && attend('', 'unknown') === null);
+  check('月1回・初日だけの出社は、フルリモート希望の要員と合う', !remoteMismatch(0.5, 0.5) && !remoteMismatch(0.5, 0) && remoteMismatch(0.5, 1) && remoteMismatch(0.5, 'some'));
+  check('週1出社まで可の要員は週1の案件に合い、週3には合わない。読み取れない側があれば外さない', !remoteMismatch(1, 1) && remoteMismatch(1, 3) && !remoteMismatch(1, 'some') && !remoteMismatch(null, 5) && !remoteMismatch(0.5, null));
+
+  section('日付の注記（rowNotes）');
+  const got = new Date('2026-12-14T10:00:00+09:00');
+  const IV: Array<[string, string | null]> = [
+    ['【12/21(月)10:00~面談予定!】Java案件', '2026-12-21'], ['16日Web面談あり', '2026-12-16'], ['面談日:12/21', '2026-12-21'], ['本日面談', '2026-12-14'], ['明日面談予定', '2026-12-15'], ['1/7(木)14時から面談', '2027-01-07'],
+    ['1/1面談', null], ['1月~/面談1回', null], ['面談:2回(1/2弊社WEB面談、2/2対面面談)', null], ['面談:1回', null],
+  ];
+  for (const [t, want] of IV) check(`面談の日「${t}」→ ${want ?? 'なし'}`, interviewDateOf(t, got) === want, String(interviewDateOf(t, got)));
+  const note = (day: string) => interviewPassedNote('12/16 面談予定', got, new Date(`${day}T09:00:00+09:00`));
+  check('面談の日の翌日から注記が付く（当日は付かない）', note('2026-12-16') === '' && note('2026-12-17') === '面談予定日（12/16）が過ぎている。まだ募集中かを確認', note('2026-12-17'));
+  const start = (t: string, from: string | null = '2027-02-01') => startMismatchNote(t, from, got);
+  check('開始が要員の稼働開始の月より早ければ注記', start('1月').includes('案件は1月、要員は2月から') && start('2027年1月~3月') !== '' && start('即日').includes('即日'), start('1月'));
+  check('2月・1月or2月・1月以降・相談可・稼働開始が不明なら付けない', ['2月', '3月', '1月or2月', '1月以降', '1月（相談可）', ''].every((t) => start(t) === '') && start('1月', null) === '');
+  const once = withRowNotes('本人の希望: Java', [start('1月'), '']);
+  check('注記は先頭に1行・付け直しても増えず、当てはまらなくなれば消える', once.split('\n').length === 2 && withRowNotes(once, [start('1月'), '']) === once && withRowNotes(once, ['', '']) === '本人の希望: Java');
+
+  section('外部マッチ: 同じ案件に載せる人数の上限（overCapRows）');
+  const row = (cells: Record<string, string>) => EXT_HEADER.map((n) => ({ 案件名: '販売管理システムの刷新', 勤務地: '品川駅', 対応状況: '未着手', 優先度: 'B', ...cells } as Record<string, string>)[n] ?? '');
+  const over = (rows: string[][], max = 3) => [...overCapRows(rows, max)].sort((a, b) => a - b).join(',');
+  const A = { 優先度: 'A（強く推奨）' };
+  check('3人までは外さず、4人目からは優先度の低い行を外す', over([row({}), row({}), row({})]) === '' && over([row({}), row(A), row(A), row(A)]) === '0');
+  check('同じ優先度なら必須の△が少ない行を残す', over([row({ 判定の理由: '△ 必須: Java' }), row({ 判定の理由: '○ 必須: Java' }), row(A), row(A)]) === '0');
+  check('営業が手を付けた行（提案済・メモあり）は外さず、枠を使う', over([row({ 対応状況: '提案済' }), row({ メモ: '確認中' }), row(A), row(A)]) === '3');
+  check('見送りの行は数えない・勤務地が違えば別の案件・0なら上限なし', over([row({ 対応状況: '見送り' }), row({}), row({}), row({})]) === '' && over([row({ 勤務地: '大阪市' }), row({}), row({}), row({})]) === '' && over([row({}), row({}), row({}), row({})], 0) === '');
+  const withNo = { 案件名: '架空在庫システムの新規開発（Spring/SpringBoot）' };
+  const withoutNo = { 案件名: '架空在庫システム新規開発（Spring/SpringBoot）' };
+  check('「の」の有無だけ違う同じ勤務地の4人は1つの案件と数え、評価の低い1人を外す', over([row({ ...withNo, ...A }), row({ ...withoutNo, ...A }), row(withNo), row({ ...withoutNo, ...A })]) === '2');
+  check('「の」の有無だけ違っても勤務地が違えば別の案件で、誰も外さない', over([row({ ...withNo, 勤務地: '大阪市' }), row(withoutNo), row(withoutNo), row(withoutNo)]) === '');
+  const tidy = planExtTidy([extHeaderRow(), ...['a', 'b', 'c', 'd'].map((k) => row({ No: '1', ID: `ext_eng_${k}_proj_x`, 追加日時: '2026/12/14 10:00' }))], '2026/12/14 12:00', 72);
+  check('片付け: 上限を超えた行は「人数の上限」で控えへ移す', tidy.counts['人数の上限'] === 1 && tidy.archive[0]?.reason === '人数の上限' && tidy.kept === 3, JSON.stringify(tidy.counts));
+}
+
+function stationCommuteChecks(): void {
+  section('駅の表と通勤距離の印（src/ses/station.ts・commute.ts。印は確認事項に足すだけで組は外さない）');
+  const size = stationTableSize();
+  check('駅の表を読める（国土数値情報の鉄道データ・8000駅名以上）', size.names > 8000 && size.stations >= size.names, JSON.stringify(size));
+  const nameOf = (t: string) => findStation(t)?.name ?? null;
+  check('駅名の取り出し: 本蓮沼（フル常駐）→本蓮沼', nameOf('本蓮沼（フル常駐）') === '本蓮沼', String(nameOf('本蓮沼（フル常駐）')));
+  check('駅名の取り出し: 中河原（京王線 中河原駅）→中河原', nameOf('中河原（京王線 中河原駅）') === '中河原');
+  check('駅名の取り出し: 小田急線 伊勢原駅→伊勢原・子安駅（京急線）→子安', nameOf('小田急線 伊勢原駅') === '伊勢原' && nameOf('子安駅（京急線）') === '子安');
+  check('駅名の取り出し: 路線名が付いた「京王線中河原駅」→中河原', nameOf('京王線中河原駅') === '中河原');
+  check('駅名の取り出し: OBP（リモート環境あり）・リモート・出社は表に無く不明', nameOf('OBP（リモート環境あり）') === null && nameOf('リモート') === null && nameOf('フルリモート（出社なし）') === null);
+  // 同名の駅の選び方
+  const fuchu = findStation('府中');
+  check('同名の駅: 府中は東京・広島などの候補を全部持つ', (fuchu?.points.length ?? 0) >= 3 && ['東京都', '広島県'].every((p) => fuchu?.points.some((x) => x.pref === p)), show(fuchu?.points.map((x) => x.pref)));
+  check('同名の駅: 文に県名があればその県（府中（東京）→東京都・府中駅（広島）→広島県・広島県 府中→広島県）',
+    locate('府中（東京）')?.pref === '東京都' && locate('府中駅（広島）')?.pref === '広島県' && locate('広島県 府中')?.pref === '広島県');
+  check('同名の駅: 県名も相手も無ければ関東の候補（府中→東京都）', locate('府中')?.pref === '東京都');
+  const near = locate('広島駅');
+  check('同名の駅: 県名が無ければ相手の位置に一番近い候補（広島駅の近くの府中→広島県）', near !== null && locate('府中', near)?.pref === '広島県', String(locate('府中', near)?.pref));
+  const pairKo = locatePair('府中', '子安駅（京急線）');
+  check('同名の駅: 府中×子安は距離が短く出る東京の府中を選ぶ（広島・徳島ではない）', pairKo?.a.pref === '東京都' && pairKo.b.pref === '神奈川県', show(pairKo));
+  const tokyoHiroshima = locatePair('府中（東京）', '府中（広島）');
+  check('府中（東京）×府中（広島）は県名どおりに選び分け、500km以上離れる', tokyoHiroshima?.a.pref === '東京都' && tokyoHiroshima.b.pref === '広島県' && distanceKm(tokyoHiroshima.a, tokyoHiroshima.b) > 500);
+  // 都道府県の補完
+  check('normalizePrefecture: 辞書に無い駅名を駅の表で補う（子安→神奈川県・本蓮沼→東京都・伊勢原→神奈川県）',
+    normalizePrefecture('子安駅（京急線）') === '神奈川県' && normalizePrefecture('本蓮沼（フル常駐）') === '東京都' && normalizePrefecture('小田急線 伊勢原駅') === '神奈川県');
+  check('normalizePrefecture: 候補が複数の県にまたがる同名の駅は補わない（辞書で決まる府中は今までどおり東京都）・表に無い語は null',
+    stationPrefecture('大久保') === null && normalizePrefecture('府中') === '東京都' && normalizePrefecture('OBP（リモート環境あり）') === null && normalizePrefecture('フルリモート') === null);
+  check('normalizePrefecture: 今までの判定は変えない（丸の内駅（愛知）→愛知県・東京都 ひばりヶ丘駅→東京都・品川駅→東京都）',
+    normalizePrefecture('丸の内駅（愛知）') === '愛知県' && normalizePrefecture('東京都 ひばりヶ丘駅') === '東京都' && normalizePrefecture('品川駅') === '東京都');
+
+  // 通勤距離の印
+  const pj = (location: string, remote: Project['remote'] = 'partial') => ({ location, remote });
+  const d1 = commuteDistanceOf(pj('本蓮沼（フル常駐）'), ['子安駅（京急線）']);
+  check('通勤: 本蓮沼×子安の直線は30km台・片道は直線km×1.7分', d1 !== null && d1.km > 30 && d1.km < 35 && Math.abs(d1.minutes - d1.km * 1.7) < 1e-9, show(d1));
+  check('通勤: 直線30km以上は「通勤: 直線約○km（片道約○分の見込み）」の1行', /^通勤: 直線約3\d+km（片道約\d+分の見込み）$/.test(commuteNoteOf(pj('本蓮沼（フル常駐）'), ['子安駅（京急線）']) ?? ''), String(commuteNoteOf(pj('本蓮沼（フル常駐）'), ['子安駅（京急線）'])));
+  const d2 = commuteDistanceOf(pj('府中（東京）'), ['子安駅（京急線）']);
+  check('通勤: 子安と府中（東京）の直線は25〜27km（既定の30km未満なので印なし・SES_COMMUTE_FLAG_KM=25 なら印が付く）',
+    d2 !== null && d2.km > 25 && d2.km < 27 && commuteNoteOf(pj('府中（東京）'), ['子安駅（京急線）']) === null &&
+      /^通勤: 直線約2[56]km/.test(withEnv({ SES_COMMUTE_FLAG_KM: '25' }, () => commuteNoteOf(pj('府中（東京）'), ['子安駅（京急線）'])) ?? ''), show(d2));
+  check('通勤: 同じ区内（新宿×渋谷）では付かない', commuteNoteOf(pj('新宿'), ['渋谷駅']) === null && (commuteDistanceOf(pj('新宿'), ['渋谷駅'])?.km ?? 99) < 5);
+  check('通勤: フルリモートの案件（remote が full・勤務地がフルリモート）では付かない',
+    commuteNoteOf(pj('本蓮沼', 'full'), ['子安駅（京急線）']) === null && commuteNoteOf(pj('フルリモート'), ['子安駅（京急線）']) === null);
+  check('通勤: 位置が引けない側があれば付かない（OBP・要員の最寄が空）', commuteNoteOf(pj('OBP（リモート環境あり）'), ['子安駅']) === null && commuteNoteOf(pj('本蓮沼'), ['']) === null);
+  check('通勤: 要員は最寄駅が引けなければ住まいを使う', commuteNoteOf(pj('本蓮沼'), ['', '神奈川県 子安駅'])?.startsWith('通勤: 直線約3') === true);
+  check('通勤: 片道の係数は SES_COMMUTE_MIN_PER_KM・印の距離は SES_COMMUTE_FLAG_KM で変えられる・0 なら印なし',
+    /片道約\d+分/.test(withEnv({ SES_COMMUTE_MIN_PER_KM: '2' }, () => commuteNoteOf(pj('本蓮沼'), ['子安駅'])) ?? '') &&
+      Math.abs((withEnv({ SES_COMMUTE_MIN_PER_KM: '2' }, () => commuteDistanceOf(pj('本蓮沼'), ['子安駅']))?.minutes ?? 0) - (d1 ? d1.km * 2 : -1)) < 1e-9 &&
+      withEnv({ SES_COMMUTE_FLAG_KM: '40' }, () => commuteNoteOf(pj('本蓮沼'), ['子安駅'])) === null &&
+      withEnv({ SES_COMMUTE_FLAG_KM: '0' }, () => commuteNoteOf(pj('本蓮沼'), ['伊勢原駅'])) === null);
+
+  // 行への反映（優先度は変えない）
+  const base = {
+    id: 'ownmatch_c_p1', ownEngineerId: 'c', ownEngineerName: 'C.C', projectId: 'p1', projectTitle: 'Java開発', projectRate: 70,
+    requiredProjectRate: 65, rateGapMan: 5, meetsRate: true, skillMatchRate: 1, band: 'strong' as const, locationOk: true, timingOk: true,
+    needsReview: false, score: 100, reason: '必要案件単価65万円に対し案件単価70万円。', agentEmail: 'x@example.com', detectedAt: new Date(), properLabel: 'C.C',
+    judgment: { verdict: 'recommend', work: '', met: [], gaps: [], levelFit: '', pitch: '', concerns: [], reviewNotes: [], checks: [{ kind: '必須', requirement: 'Java', status: 'met', quote: 'Java' }] },
+  };
+  const far = { ...base, engineerResidence: '小田急線 伊勢原駅' } as unknown as ProperCandidate;
+  const nearCand = { ...base, engineerResidence: '渋谷駅' } as unknown as ProperCandidate;
+  const header = SALES_COLUMNS.map((c) => c.name);
+  const confirmOf = (c: ProperCandidate, loc: string, remote: Project['remote'] = 'partial') => String(salesRowOf(c, project({ location: loc, remote }))[header.indexOf('確認事項')]);
+  check('営業リスト: 遠い組の確認事項に通勤の1行が入り、優先度は印の有無で変わらない',
+    /通勤: 直線約5\d+km（片道約\d+分の見込み）/.test(confirmOf(far, '本蓮沼（フル常駐）')) && salesPriorityOf(far) === salesPriorityOf({ ...far, engineerResidence: '' } as ProperCandidate));
+  check('営業リスト: 近い組・フルリモート・要員の最寄が不明な組には入らない',
+    !confirmOf(nearCand, '新宿').includes('通勤:') && !confirmOf(far, '本蓮沼', 'full').includes('通勤:') && !confirmOf({ ...far, engineerResidence: undefined } as ProperCandidate, '本蓮沼').includes('通勤:'));
+  const ej = { verdict: 'recommend' as const, work: '保守', met: [], gaps: [], levelFit: '', pitch: '', concerns: [], reviewNotes: [], checks: [] };
+  const extConfirm = (nearestStation: string, loc: string, remote: Project['remote'] = 'partial') =>
+    String(extRowOf({ no: 1, priority: 'A 提案推奨', engineer: engineer(['Java'], { nearestStation, residence: '' }), project: project({ location: loc, remote }), judgment: ej, addedAt: new Date() })[EXT_HEADER.indexOf('確認すること')]);
+  check('外部マッチ: 確認することに通勤の1行（最寄駅から。フルリモート・近い組には入らない）',
+    extConfirm('子安駅（京急線）', '本蓮沼（フル常駐）').includes('通勤: 直線約32km') && !extConfirm('子安駅（京急線）', '本蓮沼', 'full').includes('通勤:') && !extConfirm('渋谷駅', '新宿').includes('通勤:'));
+
+  // ラベルの集計
+  const dist = commuteDistribution([
+    { project: project({ location: '新宿' }), residence: '渋谷駅', skipReason: '勤務地・通勤' },
+    { project: project({ location: '府中（東京）' }), residence: '子安駅', skipReason: '勤務地・通勤' },
+    { project: project({ location: '本蓮沼' }), residence: '子安駅', skipReason: '勤務地・通勤' },
+    { project: project({ location: '本蓮沼' }), residence: '伊勢原駅', skipReason: '勤務地・通勤' },
+    { project: project({ location: 'OBP' }), residence: '子安駅', skipReason: '勤務地・通勤' },
+    { project: project({ location: '本蓮沼', remote: 'full' }), residence: '子安駅', skipReason: '勤務地・通勤' },
+    { project: project({ location: '新宿' }), residence: '渋谷駅', skipReason: '単価が安い' },
+    { project: project({ location: '新宿' }), residence: null, skipReason: '勤務地・通勤' },
+  ]);
+  check('ラベル評価: 見送り理由「勤務地・通勤」の組を数え、直線距離を〜20／20〜30／30〜40／40km〜に分ける',
+    dist.skippedByCommute === 7 && dist.measured === 4 && dist.unmeasured === 3 &&
+      dist.buckets['〜20km'] === 1 && dist.buckets['20〜30km'] === 1 && dist.buckets['30〜40km'] === 1 && dist.buckets['40km〜'] === 1 && dist.allRated.measured === 5 && dist.allRated.buckets['〜20km'] === 2, show(dist));
+  check('ラベル評価: 距離を出せない理由を出力に書く', dist.note.includes('フルリモート') && dist.note.includes('駅の表に無い'));
+}
+
+// LLM_PROVIDER=claude-code: 偽の claude（node スクリプト）で、引数・環境変数・結果の扱いを確かめる（実際の CLI・ネットワークは使わない）
+async function claudeCodeChecks(): Promise<void> {
+  const { mkdtemp, writeFile, readFile, chmod, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = await mkdtemp(join(tmpdir(), 'fake-claude-'));
+  const bin = join(dir, 'claude');
+  const dump = join(dir, 'dump.json');
+  const modeFile = join(dir, 'mode.txt'); // 子プロセスには許可リスト外の環境変数が渡らないため、動作の切替はファイルで行う
+  const script = `#!/usr/bin/env node
+const fs = require('fs');
+const mode = fs.existsSync(${JSON.stringify(modeFile)}) ? fs.readFileSync(${JSON.stringify(modeFile)}, 'utf8') : '';
+let input = '';
+process.stdin.on('data', (c) => (input += c));
+process.stdin.on('end', () => {
+  const files = fs.readdirSync('.').filter((f) => f.endsWith('.pdf'));
+  fs.writeFileSync(${JSON.stringify(dump)}, JSON.stringify({ args: process.argv.slice(2), env: process.env, input, files }));
+  const usage = { input_tokens: 10, output_tokens: 5 };
+  let out;
+  if (mode === 'limit') out = { is_error: true, subtype: 'success', result: 'Claude AI usage limit reached|1700000000', usage };
+  else if (mode === 'nostruct') out = { is_error: false, result: 'x', usage };
+  else out = { is_error: false, result: 'x', structured_output: { ok: true }, usage };
+  process.stdout.write(JSON.stringify(out));
+});
+`;
+  await writeFile(bin, script);
+  await chmod(bin, 0o755);
+  const saved = { bin: process.env.CLAUDE_CODE_BIN, key: process.env.ANTHROPIC_API_KEY, tok: process.env.CLAUDE_CODE_OAUTH_TOKEN };
+  process.env.CLAUDE_CODE_BIN = bin;
+  process.env.ANTHROPIC_API_KEY = 'dummy-api-key';
+  process.env.CLAUDE_CODE_OAUTH_TOKEN = 'dummy-oauth-token';
+  const read = async () => JSON.parse(await readFile(dump, 'utf8')) as { args: string[]; env: Record<string, string>; input: string; files: string[] };
+  const schema = { type: 'object', properties: { ok: { type: 'boolean' } } };
+  try {
+    await writeFile(modeFile, 'ok');
+    const out = await claudeCodeJson('システム', 'ユーザー', schema, 1000, { model: 'm-test', maxRetries: 0 });
+    const d = await read();
+    check('claude-code: structured_output を返し、引数に -p・--output-format json・--model・--json-schema があり --bare は無い',
+      JSON.stringify(out) === '{"ok":true}' && d.args.includes('-p') && d.args[d.args.indexOf('--output-format') + 1] === 'json' &&
+        d.args[d.args.indexOf('--model') + 1] === 'm-test' && d.args.includes('--json-schema') && !d.args.includes('--bare') && d.input === 'ユーザー', show(d.args));
+    check('claude-code: 子プロセスに ANTHROPIC_API_KEY を渡さず CLAUDE_CODE_OAUTH_TOKEN は渡す',
+      d.env.ANTHROPIC_API_KEY === undefined && d.env.CLAUDE_CODE_OAUTH_TOKEN === 'dummy-oauth-token');
+    check('claude-code: 使用量を記録する', getLlmUsageLog().some((u) => u.model === 'm-test' && u.inputTokens === 10 && u.outputTokens === 5));
+
+    await claudeCodeJsonWithDocuments('s', 'u', schema, [{ mediaType: 'application/pdf', dataBase64: Buffer.from('%PDF-test').toString('base64') }], 1000, { maxRetries: 0 });
+    const dd = await read();
+    check('claude-code: PDF を doc1.pdf として置き、Read だけを許可して本文に載せる',
+      dd.files.includes('doc1.pdf') && dd.args[dd.args.indexOf('--tools') + 1] === 'Read' && dd.args.includes('Read(./doc1.pdf)') && dd.input.includes('doc1.pdf'), show(dd.args));
+
+    await writeFile(modeFile, 'limit');
+    let limitErr: unknown;
+    try {
+      await claudeCodeJson('s', 'u', schema, 1000, { maxRetries: 0 });
+    } catch (e) {
+      limitErr = e;
+    }
+    check('claude-code: 利用上限のエラーは SubscriptionLimitError（固定文言）で、残高切れ扱いになる',
+      limitErr instanceof SubscriptionLimitError && isCreditExhausted(limitErr) && !String((limitErr as Error).message).includes('1700000000'));
+
+    await rm(dump, { force: true });
+    await writeFile(modeFile, 'ok');
+    let afterLimit: unknown;
+    try {
+      await claudeCodeJson('s', 'u', schema, 1000, { maxRetries: 0 });
+    } catch (e) {
+      afterLimit = e;
+    }
+    const spawned = await readFile(dump, 'utf8').then(() => true, () => false);
+    check('claude-code: 上限に達した後の呼び出しは CLI を起動せず SubscriptionLimitError', afterLimit instanceof SubscriptionLimitError && !spawned);
+    __resetClaudeCodeLimitForTest();
+
+    await writeFile(modeFile, 'nostruct');
+    let schemaErr: unknown;
+    try {
+      await claudeCodeJson('s', 'u', schema, 1000, { maxRetries: 0 });
+    } catch (e) {
+      schemaErr = e;
+    }
+    check('claude-code: structured_output が無ければ LlmOutputError(schema)', schemaErr instanceof LlmOutputError && schemaErr.problem === 'schema');
+  } finally {
+    for (const [k, v] of [['CLAUDE_CODE_BIN', saved.bin], ['ANTHROPIC_API_KEY', saved.key], ['CLAUDE_CODE_OAUTH_TOKEN', saved.tok]] as const) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await rm(dir, { recursive: true, force: true });
+  }
 }

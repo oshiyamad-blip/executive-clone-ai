@@ -26,22 +26,18 @@ export interface SkillMatch {
 // 「満たす」とみなす。確実な含意（Spring Boot ⇒ Spring 等）は同等（equiv）に数え、それ以外の含意は implied（推定）に数える。
 // 対象が空なら null（＝不明。添付の解析失敗などで空になった案件を「誰にでも100%一致」とはみなさない）
 export function skillMatch(required: string[], have: string[], opts: { softUnstated?: boolean } = {}): SkillMatch | null {
-  const targets = [
-    ...new Map(required.flatMap((r) => parseRequirements(r)).map((r) => [r.label.toLowerCase(), r] as const)).values(),
-  ];
+  const targets = targetsOf(required);
   if (targets.length === 0) return null;
-  const haveByKey = new Map(have.map((h) => [h.toLowerCase(), h] as const));
-  const haveKeys = new Set(haveByKey.keys());
-  const haveCategories = new Set(have.map((h) => skillCategory(h)));
+  const { haveByKey, haveKeys, haveCategories } = haveIndexOf(have);
   const breakdown: SkillBreakdown = { exact: [], implied: [], equiv: [], missing: [], via: {} };
   const hits = targets.map((r) => bestCoverage(r.members, haveKeys));
   // 要員側に工程・役割・業種の記載がひとつも無い（技術名だけのスキルシート・抽出）ときの工程・役割・業種の必須は、
   // 技術の必須を1つ以上満たしていれば不足と決めつけず推定（直接の記載なし）に数える。強マッチにはせず、AI判定で確認事項にする
-  const techMatched = targets.some((r, i) => hits[i] !== null && softCategoryOf(r.members) === null);
+  const techMatched = targets.some((r, i) => hits[i] !== null && r.soft === null);
   for (const [i, r] of targets.entries()) {
     const hit = hits[i];
     if (!hit) {
-      const soft = softCategoryOf(r.members);
+      const soft = r.soft;
       if (soft && techMatched && opts.softUnstated !== false && !haveCategories.has(soft)) {
         breakdown.implied.push(r.label);
         breakdown.via[r.label] = UNSTATED_VIA;
@@ -56,6 +52,32 @@ export function skillMatch(required: string[], have: string[], opts: { softUnsta
   }
   return { rate: (targets.length - breakdown.missing.length) / targets.length, breakdown };
 }
+
+// 一次選抜は同じ必須・要員スキルの配列を何千組にも使うため、解釈した結果を配列ごとに控える。
+// 配列は書き換えられることがあるため中身が控えた時と同じかを確かめる。同義辞書は実行中に変わるので被覆の判定は控えない
+function memoByContent<T>(build: (items: string[]) => T): (items: string[]) => T {
+  const cache = new WeakMap<string[], { items: string[]; value: T }>();
+  return (items) => {
+    const hit = cache.get(items);
+    if (hit && hit.items.length === items.length && hit.items.every((x, i) => x === items[i])) return hit.value;
+    const value = build(items);
+    cache.set(items, { items: [...items], value });
+    return value;
+  };
+}
+
+const targetsOf = memoByContent((required) =>
+  [...new Map(required.flatMap((r) => parseRequirements(r)).map((r) => [r.label.toLowerCase(), r] as const)).values()].map(
+    (r) => ({ label: r.label, members: r.members, soft: softCategoryOf(r.members) }),
+  ),
+);
+
+const haveIndexOf = memoByContent((have) => {
+  const haveByKey: ReadonlyMap<string, string> = new Map(have.map((h) => [h.toLowerCase(), h] as const));
+  const haveKeys: ReadonlySet<string> = new Set(haveByKey.keys());
+  const haveCategories: ReadonlySet<SkillCategory | null> = new Set(have.map((h) => skillCategory(h)));
+  return { haveByKey, haveKeys, haveCategories };
+});
 
 // 要員側に記載が無ければ不足と決めつけない要件の種類（工程・役割・業種）
 const SOFT_CATEGORIES: ReadonlySet<SkillCategory> = new Set(['phase', 'role', 'domain']);
@@ -105,8 +127,7 @@ export function assessSkills(
   have: string[],
 ): SkillAssessment {
   const preferredMatch = skillMatch(project.preferredSkills, have);
-  // 尚可の一致数には記載の無い工程・役割・業種を数えない（一致を水増ししない）
-  const preferred = preferredCount(skillMatch(project.preferredSkills, have, { softUnstated: false }));
+  const preferred = preferredCount(preferredMatch);
   const required = skillMatch(project.requiredSkills, have);
   if (required) return { rate: required.rate, basis: 'required', titleHits: [], breakdown: required.breakdown, preferred };
   if (preferredMatch) return { rate: preferredMatch.rate, basis: 'preferred', titleHits: [], breakdown: preferredMatch.breakdown, preferred };
@@ -119,11 +140,12 @@ export function assessSkills(
   return { rate: 0, basis: 'unknown', titleHits, breakdown: null, preferred };
 }
 
+// 尚可の一致数には記載の無い工程・役割・業種を数えない（一致を水増ししない）
 function preferredCount(m: SkillMatch | null): PreferredMatch {
   if (!m) return { matched: 0, total: 0 };
   const b = m.breakdown;
-  const matched = b.exact.length + b.equiv.length + b.implied.length;
-  return { matched, total: matched + b.missing.length };
+  const matched = b.exact.length + b.equiv.length + b.implied.filter((r) => b.via[r] !== UNSTATED_VIA).length;
+  return { matched, total: b.exact.length + b.equiv.length + b.implied.length + b.missing.length };
 }
 
 // 含意だけで満たした必須スキルの注記（「Java は Spring Boot の経験から推定」）。無ければ null

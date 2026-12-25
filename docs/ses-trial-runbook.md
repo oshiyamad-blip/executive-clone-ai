@@ -21,6 +21,7 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
    - `run: true` なら `startEpoch` を今回の対象の始まりにする（本番が読んだ分を読み直さない。下の 2. の「前回の対象の終わり」の代わり）。
      mode が api（本番が6時間以上止まっている）・trial への切り替わりは reason を実行ログの K（エラー）や改善点に書く
 1. `RUN_DIR` を作る（例: `<scratchpad>/run_YYYYMMDD_HHMM`）。`out/` `list/` `chunks/` を作る
+   - サブエージェントに渡す指示ファイルとワークフローの台本は `scripts/ses-trial/` にある（`{RUN}` を `RUN_DIR` に置き換えて `RUN_DIR` に写す。抽出・判定・外部マッチの判定・一覧の指示）。コンテナが片付けられてスクラッチパッドが空になったときは、ここから作り直し、表の写し（roster.json・existing.json など）は 2. の手順でシートから読み直す
 2. 実行ログのシートの「実行ログ」タブの最後の行から、前回の「対象の終わり（epoch秒）」を読む。これが今回の対象の始まり（上の 0. の `startEpoch` の方が大きければそちら）。
    今回の対象の終わりは、実行開始の時刻（epoch秒）
    - **未着手がたまっているか**（本番の `SES_PAUSE_AB_UNTOUCHED` と同じ判定）: 営業リストの「全体」の `B1:M1000` を `get_values` で読み（保存されたファイルのパスを使う）、
@@ -37,7 +38,7 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
      （平日の夜 21:00〜08:00 や土日の区切りのように8時間より長い区切りも、重なっていれば丸ごと一覧する）。スレッドが1000に届かなければ、
      それまでに一覧した一番古い区切りの始まりからさらに8時間前までと重なる区切りを一覧し、1000に届くか、前の回の対象の終わりに着くまで繰り返す
      （区切りを飛ばさない。1000を超えた分はチャンク分けの max で新しい順に削られる）。
-     チャンク分けは `npm run --silent ses:trial:chunks -- <RUN_DIR> 45 0.5 1000`（新しい順に1000スレッドまで。外した分は `deferred.jsonl` の `reason: olderThanResumeCap`）。
+     チャンク分けは `npm run --silent ses:trial:chunks -- <RUN_DIR> 45 1 1000`（新しい順に1000スレッドまで。外した分は `deferred.jsonl` の `reason: olderThanResumeCap`）。
      実行ログの B（対象の始まり）は実際に一覧した一番古い区切りの始まりにし、D 列に「再開（新しい順に1000通まで）」と添える。通常の回（再開でない回）は今どおり（max は付けない）
 3. `npm install`（未導入なら）のあと、`RUN_DIR=... PHASE=prompts npx tsx src/ses/trial/harness.ts` を実行する。
    抽出の指示文（`extract_system.txt`）とJSONの形（`extract_schema.json`）ができる
@@ -47,29 +48,30 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 1. **一覧**: 区切りは `npm run --silent ses:trial:windows -- <startEpochSec> <endEpochSec>` で作る（標準出力は `[[after,before],...]`）。
    平日（JST の月〜金）の 08:00〜21:00 は30分ごと、夜間・土日は続いている間を1つの区切りにまとめる（祝日は見ない）。夜間・休日の区切りは1担当でページを最後までたどる。
    区切りごとにサブエージェントへ一覧を頼む。
+   - Gmail が不審な送信者（`SUSPICIOUS_SENDER`）として一覧から省いた件数は、一覧の担当に報告させ、実行ログの「エラー」の列に「不審な送信者として省かれた N 件」と残す。一覧は前の回と重なる1時間も読むので、N は今回の対象の時間（h）の分だけを数え、重なった時間の分は入れない（中身は読めない。安全のための仕組みなので、別の道具で取りに行かない）。
    - Gmail の検索が `after:`/`before:` の秒指定を受け付けず（0件）、`nextPageToken` も返さない（1回50スレッドまで）ときは、時間単位で一覧する。
-     `npm run --silent ses:trial:listhours -- plan <startEpochSec> <endEpochSec>` の出力 `{"hours":[0..H],"groups":[[..],..],"queries":[..]}` の区切り（group）ごとに一覧担当を1つ起動する
+     `npm run --silent ses:trial:listhours -- plan <startEpochSec> <endEpochSec>` の出力 `{"hours":[0..H],"groups":[[..],..],"queries":[..]}` の区切り（group）ごとに一覧担当を1つ起動する（検索までの遅れを30分、届いたメールが検索に出るまでの遅れを15分見込んで覆う）
      （平日 08:00〜21:00 の時間は1時間ずつ、それ以外は6時間まで。毎分の上限があるので同時は4担当まで）。
      担当は時間 h ごとに `queries[h]`（`label:SES newer_than:{h+1}h older_than:{h}h` に、件名だけで明らかな要員メールの除外 `-subject:"要員紹介"` などを足したもの。h=0 は `newer_than:1h`。`listQueryOf`）を `THREAD_VIEW_MINIMAL`・`pageSize: 50` で呼ぶ。
      50件返ったら取りこぼしがあるので、まず送信元ドメインで分ける: その時間に多かった送信元ドメイン（上位）を `from:(<ドメイン> OR <ドメイン> …)` と `-from:(同じ並び)` に分けて呼び直す。
      それでも50件のものは、その時間のクエリを `has:attachment` と `-has:attachment` に分ける。`larger:`/`smaller:` のサイズ指定は結果が大きく重なり、きれいに分割できなかったので使わない。
      internalDate は最新メッセージIDから `Number(BigInt('0x'+id) >> 20n)`（ms）で出す。
      `Resource has been exhausted` が返ったら60秒待って同じ呼び出しをやり直す（3回まで）。それでも失敗したら、取れた分を書いたうえで取れなかった時間・条件を報告する。
-     行は `list/sNN.tsv` に書く（形式は上と同じ）。全担当が終わったら `npm run --silent ses:trial:listhours -- fix <RUN_DIR> <startEpochSec> [endEpochSec]` で範囲外を落として重複を除き、`list/w00.tsv` にまとめる
+     行は `list/sNN.tsv` に書く（形式は上と同じ）。全担当が終わったら `npm run --silent ses:trial:listhours -- fix <RUN_DIR> <startEpochSec> <endEpochSec> <前の回のRUN_DIR>` で範囲外を落として重複を除き、`list/w00.tsv` にまとめる（前の回のフォルダを渡すと、始まりの15分前までで前の回の一覧に無いメールも拾う。届いたメールは検索に出るまで数分遅れ、前の回の終わり際の分が漏れるため。拾った数は出力の `late`。前の回の一覧が無ければさかのぼらない）
      （標準出力は件数だけ `{"read":N,"kept":K,"dropped":D}`）。そのあとは同じくチャンク分けへ進む。
    Gmail の `search_threads` を `label:SES after:<始まり> before:<終わり>`（epoch秒）、`THREAD_VIEW_MINIMAL`、`pageSize: 50` で呼び、
    次のページが無くなるまで取り、各スレッドについて `スレッドID<TAB>最新メッセージID<TAB>internalDate<TAB>送信者<TAB>件名<TAB>メッセージ数` の行を `list/wNN.tsv` に書く
    （最新メッセージID・internalDate・件名・送信者は、そのスレッドのうち区切りの時間内に受信した一番新しいメッセージのもの。メッセージ数はスレッド全体。
    プレビューに出るのは古い5通までなので、メッセージ数が5を超えるスレッドは最新メッセージIDを空にする。件名のタブ・改行は空白に置き換える）
-2. **チャンク分け**: `npm run ses:trial:chunks -- <RUN_DIR> [chunkSize=30] [keep=1] [max=0]` を実行する（`max` は新しい順に残すスレッド数。0 は上限なし。再開した回だけ 1000 を付ける。環境変数 `SES_TRIAL_MAX_THREADS` でも可で、引数が優先）。試運転は `keep=0.5`（使用量を抑えるため件名の点数 `subjectPriority` の上位半分だけ抽出する。外したメールは `<RUN_DIR>/deferred.jsonl` に残る）で行う。スレッドIDの重複を除き（internalDate が大きい行）、受信時刻の順に30件ずつ
+2. **チャンク分け**: `npm run ses:trial:chunks -- <RUN_DIR> [chunkSize=30] [keep=1] [max=0]` を実行する（`max` は新しい順に残すスレッド数。0 は上限なし。再開した回だけ 1000 を付ける。環境変数 `SES_TRIAL_MAX_THREADS` でも可で、引数が優先）。試運転は `keep=1`（後回しにせず全部抽出する。ユーザーの判断。以前は使用量を抑えるため `keep=0.5` で件名の点数 `subjectPriority` の上位半分だけ抽出し、外したメールを `<RUN_DIR>/deferred.jsonl` に残していた）で行う。スレッドIDの重複を除き（internalDate が大きい行）、受信時刻の順に30件ずつ
    `chunks/cNN`（各行 `スレッドID<TAB>受信日時ISO<TAB>最新メッセージID<TAB>メッセージ数`）に分ける。件名だけで明らかな要員メール（`engineerBySubject`）は抽出に回さず `out/skip.jsonl` に書く。
    前の回（兄弟の `run_*`、または `CARRY_DIRS`）で1案件と抽出したメールと同じ送信者・同じ件名の再送（受信が新しく、遡り期間内）は抽出に回さず、前の行を写して `out/resent.jsonl` に書く
    （一覧・まとめの件名は、案件名が件名に含まれるときだけ。2案件以上のメールは対象外）。
    古い形の一覧（`スレッドID<TAB>スレッドID<TAB>internalDate<TAB>送信者`）も読める。標準出力は件数だけ（`threads`・`capped`（max で外した数）・`skippedBySubject`・`deferred`（keep で外した数）・`chunks`・`resent`（再送として使い回した数））
-3. **抽出**: チャンクごとにサブエージェントを起動する（下の「抽出の指示」をそのまま渡す）。結果は `out/cNN.jsonl`
+3. **抽出**: チャンクごとにサブエージェントを起動する（下の「抽出の指示」をそのまま渡す）。結果は `out/cNN.jsonl`。終わったら、`chunks/cNN` のスレッドIDと `out/cNN.jsonl` の threadId を突き合わせる。抜けや知らない ID（写し間違い）、`error` の行があれば、その行を消して、抜けた行だけのチャンクを1つ作って抽出し直す
    （チャンクごとに Agent を個別に同時起動する。1つのワークフローにまとめると同時に動く数が絞られ、約2倍の時間がかかる）
 4. すべてのチャンクで行数が入力（`chunks/cNN` の行数）と一致することを確かめる。足りないチャンクは同じ指示で再実行する
-5. 判定（`PHASE=prep`）の前に、本体が `npm run ses:trial:bodyfix -- <RUN_DIR> <transcriptDir>` を実行し、bodyHead を作業記録から差し替える。transcriptDir はこのセッションの transcript のディレクトリ（`~/.claude/projects/<プロジェクト>/<セッションID>/subagents`）。`get_thread` と `get_message` の結果の両方を読み、同じスレッドは最新メッセージの internalDate が大きい方（同じなら messages が多い方）を使う。`skippedBySubject: true` の行は差し替えない。標準出力は件数だけ（`rows`・`replaced`・`notFound`・`skippedLinkOnly`・`skippedBySubject`・`transcripts`）。元の out は `<RUN_DIR>/out_backup/` に残る
+5. 判定（`PHASE=prep`）の前に、本体が `npm run ses:trial:bodyfix -- <RUN_DIR> <transcriptDir>` を実行し、bodyHead を作業記録から差し替える。transcriptDir はこのセッションの transcript のディレクトリ（`~/.claude/projects/<プロジェクト>/<セッションID>/subagents`）。`get_thread` と `get_message` の結果の両方を読み、同じスレッドは最新メッセージの internalDate が大きい方（同じなら messages が多い方）を使う。`skippedBySubject: true` の行は差し替えない。標準出力は件数だけ（`rows`・`replaced`・`notFound`・`skippedLinkOnly`・`skippedBySubject`・`transcripts`）。元の out は `<RUN_DIR>/out_backup/` に残る 要員メールは先頭500文字、複数の要員が載ったメールだけ12000文字まで残す（外部マッチの判定で、本人の部分を切り出すため）。
 
 ### 抽出の指示（サブエージェントに渡す）
 
@@ -78,7 +80,7 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 > 入力ファイルの各行（スレッドID<TAB>受信日時ISO<TAB>最新メッセージID<TAB>メッセージ数）について、1件も飛ばさずに:
 > 1. 最新メッセージIDがあれば `get_message`（PLAIN_TEXT）で最新の1通だけを取り、その件名・From・本文を使う。最新メッセージIDが空なら `get_thread`（PLAIN_TEXT）で取り、最新のメッセージを使う。
 >    古いメッセージに別の案件がある可能性は、メッセージ数が2以上で件名に「再送」「再掲」を含まないときだけ `get_thread` で確かめる。
->    本文が「表示されない方はこちら」のようなリンクだけなら FULL_CONTENT の HTML 本文を使う。
+>    本文が「表示されない方はこちら」のようなリンクだけ（URL だけ・数行だけ）なら、HTML の本文に案件が入っていることが多い。その最新メッセージを get_message（messageFormat=FULL_CONTENT）で取り、htmlBody のタグを除いた文章から案件を全部抽出する（1通に案件が並ぶ一覧なら projects[] に全部入れる）。結果が会話に直接返ってもファイルに保存されても、htmlBody は python で読んでタグを除く（手で写さない。保存されなかったときは、返った JSON をそのまま python のファイルに書いてから読む）。bodyHead は書かない（本体の ses:trial:bodyfix が本番と同じ方法で HTML から作る）。listPageUrl には plaintextBody の最初の URL（配信停止の URL は除く）を python で入れる。htmlBody も外部のページ（スプレッドシートなど）へのリンクだけで案件が書かれていなければ、projects は空にして error は書かない（外部のページは開かない）。htmlBody が空のときだけ、従来どおり get_message（messageFormat=RAW）を `npm run --silent ses:trial:raw -- <ファイル> <RUN_DIR>/attach` にかけ、attach_*.json の body から抽出する。
 >    同じスレッドに、最新とは別の案件を載せた古いメッセージ（再送ではなく別の募集）があれば、その案件も projects[] に入れる（最新だけを見ると、同じ相手が同じスレッドで続けて送った別の案件を取りこぼす）
 > 2. 前段の判定（AIを使わない）: 本文の各行の先頭80文字（「>」の引用行は除く。行頭の【】■◆・や番号の飾りは無視）で、
 >    要員の見出し（氏名／名前／イニシャル／最寄駅／最寄り駅／最寄り／最寄／住まい／居住地／所属／稼働／稼動／並行状況／技術者番号／希望単価／希望単金／稼働開始日／稼働可能日／性別）と
@@ -90,13 +92,15 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 > 3. **添付（案件メールだけ。要員メールの添付＝スキルシートは読まない）**: 手順1の PLAIN_TEXT の結果の attachments に表計算（xlsx / xls。csv は本番も読まないので対象外）か PDF があるときだけ、
 >    同じメッセージを `get_message`（messageFormat=RAW）で取る。結果が大きくてファイルに保存されたら、そのパスを
 >    `npm run ses:trial:raw -- <保存ファイルのパス> <RUN_DIR>/attach` に通す（標準出力は件数・文字数だけ。添付の名前・中身・Message-ID は `<RUN_DIR>/attach/attach_<ファイル名>.json` にだけ書かれる）。
->    表計算は JSON の `attachments[].text`（40000文字まで）を抽出に使う（本文の後ろに続けて読む）。PDF も JSON の `text`（`unpdf` で文字にしたもの。40000文字まで）を使う（`pdfPath` を Read で読むのはやめる。試運転のコンテナには PDF を画像にする道具が無い）。`text` が空（`textError: true`。画像だけの PDF・暗号化・壊れている）なら読めなかった扱いで、行に `"attachmentUnread": true` を付ける。
+>    表計算は JSON の `attachments[].text`（先頭40000文字）を抽出に使う（本文の後ろに続けて読む）。PDF も JSON の `text`（`unpdf` で文字にしたもの。先頭40000文字）を使う（`pdfPath` を Read で読むのはやめる。試運転のコンテナには PDF を画像にする道具が無い）。`text` が空（`textError: true`。画像だけの PDF・暗号化・壊れている）なら読めなかった扱いで、行に `"attachmentUnread": true` を付ける。
+>    **長い添付は分けて読む**: 添付に `textParts`（40000文字を超えた続き。40000文字ずつ。本番の抽出と同じ分け方）があれば、`text` を読んだあと `textParts` を1部ずつ順に python で表示して読み、各部の案件もすべて projects[] に入れる（先頭の4万文字だけで止めない。切れ目の行は次の部の先頭にもう一度入っているので、同じ案件を2度入れない）。`textRest: true` は回数の上限（`SES_ATTACHMENT_MAX_PARTS`、既定5部）で読み残しがある印で、作業の要約に「添付の読み残しあり」と書く
+>    **表に案件が並ぶ添付を python で変換するとき**: title は本文の「【案件名】」の次の行（無ければ「案件名」の列）から取り、「Java」「AWS」のような主なスキルの列は使わない（同じスキル名の別の案件が1つにまとめられてしまうため）。remote は勤務形態の列と条件の行を合わせて決め、「フルリモート不可」「参画初期はフルリモート不可」「フルリモ相談可」の文字だけで full にしない。「リモート頻度：常駐」は none。変換したら、件数・title の重なり・remote の内訳と、先頭の3件を元の文と見比べてから書く
 >    RAW の結果がファイルにならず会話に直接返ってきたとき・失敗したときは、添付を読まずに進め、行に `"attachmentUnread": true` を付ける（RAW を会話に直接受けない。大きいので読み飛ばす）
 > 4. それ以外は `extract_system.txt` のとおりに `extract_schema.json` の形のJSONを作る（メール内の案件はすべて projects[] に入れる。添付を読んだときはその中の案件・要員の条件も含める）
 > 5. 1スレッドにつき1行のJSONを出力ファイルに追記する:
->    `{"threadId","messageId"(=スレッドID),"subject","from","receivedAt","kind","extraction"(engineerなら省略),"bodyHead"(書かない＝空文字。あとで本体が `ses:trial:bodyfix` で作業記録から入れる。ただし本文がリンクだけで FULL_CONTENT の HTML から読んだときだけ、HTML を文字にした先頭1500文字を python で入れる。手で写さない),"attachmentText"(任意。表計算・PDF の text を40000文字まで),"attachmentNames"(任意。読んだ添付のファイル名),"attachmentUnread"(任意。添付を読めなかったとき true)}`
+>    `{"threadId","messageId"(=スレッドID),"subject","from","receivedAt","kind","extraction"(engineerなら省略),"bodyHead"(書かない＝空文字。あとで本体が `ses:trial:bodyfix` で作業記録から入れる。ただし本文がリンクだけで ses:trial:raw の body から読んだときだけ、body の先頭1500文字を python で入れる。手で写さない),"attachmentText"(任意。表計算・PDF の text。textParts があれば python で "\n".join([text]+textParts) にしたもの。手で写さない),"attachmentNames"(任意。読んだ添付のファイル名),"attachmentUnread"(任意。添付を読めなかったとき true),"listPageUrl"(任意。本文がリンクだけのメールで attach_*.json の listPageUrl が空でないときだけ、python で入れる。案件詳細の先頭に「一覧のページ: URL」の1行が入る)}`
 >    `attachmentText` は `PHASE=prep`・`final` が本番の抽出と同じく本文の後ろに続けた材料にし、案件詳細（営業リストの「案件詳細（メール本文より）」）には本文の抜粋の後ろに「【添付より】」で600文字まで足す（本文の抜粋も最大600文字）
->    取得に失敗したら `{"threadId","messageId","error"}` を追記して次へ。Gmail の quota エラーは1分待って再試行
+>    「見つからない」（not found）のときは、まず入力ファイルの行を grep で表示し直し、その ID をそのまま写して1回取り直す（同じ文字が続く所を1文字落とす写し間違いが多い）。それでも取得に失敗したら `{"threadId","messageId","error"}` を追記して次へ。Gmail の quota エラーは1分待って再試行
 > 最後の返答は「done N件: 抽出M件・案件P件・要員メールE件・エラーX件」だけ。
 
 ## 2. 表の更新（ステータスの取得を含む）
@@ -131,11 +135,13 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
    「期限切れ」タブは ID の照合（上の `expired_values.json`）にだけ使う。
    対応状況・見送り理由・精度チェックの件数は、ここで取った値から採点（4.）で数える
 3. `PHASE=prep` を実行する。`pairs.json`（要員ごとの判定する組）と `system_<要員>.txt`（判定の指示＋経歴）ができる。
+   抽出が営業元（`agentCompany`・`agentContact`・`agentEmail`）を空で返した案件・外部要員は、`PHASE=prep` が補う（`agentEmail` は行の `from` から。会社は同じ送信元アドレスの別の案件、無ければ同じドメイン（フリーメールを除く）の案件から。担当者は同じ送信元アドレスの別の案件だけから。入っている値は変えない）。
+   募集終了・充足の連絡（`isClosedNotice`。件名の先頭の「本件充足致しました」や本文の「下記案件ですが充足致しました」など）のメールの案件は、本番と同じく `PHASE=prep` も候補にしない（出力の closed には数える）。
    すでにシートにある組・クローズした組は判定し直さない
    前の回（同じ親ディレクトリの `run_*`）の抽出結果のうち受信が遡り期間内の案件も材料にし、前の回で判定済みの組は判定しない。
    判定の上限（要員ごと150組（安全弁）。通常は足切りを通った組をすべて判定する）は未判定の組だけを数えるので、上限で漏れた組は次の回に回る。出力の `carried`（前の回から回ってきた組）・`overCap`（まだ残っている組）を実行ログに書く。
    前の回の作業ディレクトリは遡り期間（14日）のあいだ消さない
-   案件の開始が要員の稼働開始（今日より前なら今日）より `PROPER_MAX_START_WAIT_DAYS`（既定45日。0 で無効）日を超えて後の組は、待機が長く出るため `PHASE=prep` が判定に回さない（出力の `startWaitSkipped`＝外した組の数。日付が読めない組は通す。外部要員の突合は変えない）
+   案件の開始が要員の稼働開始（今日より前なら今日）から暦で1か月後の同じ日（`PROPER_MAX_START_WAIT_MONTHS` 既定1。0 で無効。`PROPER_MAX_START_WAIT_DAYS` を1以上にすれば日数が優先）以降の組は、待機が長く出るため `PHASE=prep` が判定に回さない（出力の `startWaitSkipped`＝外した組の数。日付が読めない組は通す。外部要員の突合は変えない）
 4. **AI判定**: 要員ごとにサブエージェントを起動し、下の「判定の指示」を渡す。担当は1担当9組・同時に20担当まで。足りなければ空いたら順に起動する。結果は `judged_<要員>.json`
    似た要員（同じ単価・希望、スキルの重なり係数が `PROPER_GROUP_SIMILARITY` 以上）は、`PHASE=prep` が同じ案件の組を代表の1人にだけ残し、他の人の組は `group_pending.json` に回している（出力の `grouped`＝外した組の数）。
    判定のあと `PHASE=fanout` を実行する。代表の判定を似た要員の経歴で照合し、合えば `judged_<要員>.json` に足す。出力は `{"shared":N,"fallback":M}`。
@@ -143,7 +149,12 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
    実行ログの「判定した組」には「（似た要員への使い回し N 組）」を添える
 5. `PHASE=final` の前に、「クローズ済み」と「期限切れ」の A 列を読み、つないで `used_nos.json`（`{"values":[[...],...]}`。見出しを含んでよい）に置く（新しい行の No. が控えの No. と重ならないようにする。無ければ「全体」の最大の次から振る）
    `PHASE=final` は、優先度を決めるとき、案件単価が希望より `PROPER_HIGH_RATE_GAP_MAN`（既定15万円。0 で無効）以上高く、必須に「近い経験」（△）か年数不足がある組を C にする（`SALES_MIN_PRIORITY` が B なので載らない。IT 未経験×未経験可の組・単価が読めない組は対象外）。
+   基本設計が必須の案件（必須の要件に「基本設計」「外部設計」「概要設計」）は、`PROPER_BASIC_DESIGN_STRICT`（既定は有効、false/0 で無効）により、レベル照合（`level.ts`）で最上流が詳細設計以下の要員を除外し、営業リストでは経歴（工程の年数・スキルシートの文）に基本設計が無い組を C にして確認事項に「基本設計の経験が経歴に無い（必須）」を足す（IT 未経験×未経験可は対象外。`ses:eval:labels` に載らなくなる組と提案済以降の組を出す）。
+   また、待機中（稼働可能日が今日以前）の要員で、AI判定が推奨・必須がすべて○（△・年数不足なし）・単価だけが許容幅内で足りない組は B でなく A にする（確認事項に「待機中のため…」の注記。`PROPER_IDLE_PRIORITY`＝false/0 で無効）。
+   また、常駐・出社のある案件（remote が full でなく、勤務地もフルリモートでない）で、要員の最寄駅と勤務地の駅の直線距離が `SES_COMMUTE_FLAG_KM`（既定30km。0 で印なし）以上なら、確認事項（営業リスト・外部マッチとも）に「通勤: 直線約○km（片道約○分の見込み）」の1行を足す（片道は直線km×`SES_COMMUTE_MIN_PER_KM`、既定1.7分）。**印を付けるだけで、優先度・載せる載せないは変えない**（営業の反応を見て基準を決める）。駅の位置は `src/ses/data/stations.json`（駅名→`[{pref, lat, lon}]`。同名の駅は全部持ち、文に県名があればその県、無ければ相手に近い候補、相手も無ければ関東を選ぶ）。`npm run ses:eval:labels` に、見送り理由「勤務地・通勤」の組の直線距離の分布（〜20／20〜30／30〜40／40km〜）を出す。
+   駅の表の作り直し: `node scripts/build-stations.mjs [作業フォルダ]`（N02 と N03 をダウンロードして変換。境界データ N03 は約600MBで、駅の都道府県を緯度経度から判定するときだけ使い、コミットしない）。出典: 国土交通省 国土数値情報ダウンロードサイト「鉄道データ（N02-24）」https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-N02-2024.html（使用許諾 CC BY 4.0）と「行政区域データ（N03-20240101）」https://nlftp.mlit.go.jp/ksj/gml/datalist/KsjTmplt-N03-2024.html をもとに作成（編集・加工あり。サイトの利用規約は公共データ利用規約 PDL1.0）。
    また、追加日時から `SALES_KEEP_HOURS`（既定48時間。0 で今までどおり）以内の行は、今回の候補に無くても `deleteIds`・`expireIds` に入れず残す（出力の `keptRecent`＝残した行数。募集終了の案件・要員が営業中でない（希望単価が変わった）行・優先度が下限より低い行・追加日時が読めない行は今までどおり片付ける）
+   再送（別のメール）に引き当たった既存の行は、優先度が上がれば再送に切り替え、同じなら新しいメールを使い、下がる・下限より低いなら今の行のまま残す（plan の resendKept。同じメールの判定し直しだけ下げる。手で保留する必要はない）。
    `PHASE=final` を実行する。`plan.json` と `writes/wNN.json`（書き込みの範囲と値、1ファイル約15KB。書き込みは下の 6. で `ses:trial:writeplan` が変わったセルだけの `wf/wNN.json` に作り直す）ができる
    出力の `gated` が true（AI判定の失敗が多い回）のときは `plan.json`・`writes/` を作らないので、書き込みはしない（判定をやり直す）
    出力の `rekeyed`（案件IDの付け替え行数）・`deletes`（期限切れの控えへ移す行数）は実行ログに件数で書く
@@ -160,15 +171,18 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
       違うセルだけを連続する列ごとの範囲にして、`wf/wNN.json`（1ファイル60KB以下）にまとめる（M〜R 列は書かない。NBSP・前後の空白・数値の表記の違いは同じとみなす）。
       標準出力は件数だけ（`appendRows`・`updateRows`・`cellsWritten`・`cellsSkippedSame`・`files`）。
       書き込みの担当は `wf/` のファイル1つにつき1人（sonnet）。各要素の `range` に `values` をそのまま（1文字も変えずに）`update_values` で書かせる。
+      担当には要素を `python3 -c 'json.dumps(..., ensure_ascii=True)'` で出させ、その JSON をそのまま渡させる（日本語のまま写させると、英単語の大文字・小文字などを書き換えることがある。例: 案件詳細の「Spring」が「spring」になった）。外部マッチの書き込みも同じ。
       書いた後に「全体」の A1:AE<最終行> を読み戻し、`npm run ses:trial:writeplan -- verify <RUN_DIR> <書いた後の読み取りのファイル>` を実行する。
       違うセル（受信日時・追加日時・最終更新の列は除く）は `wf/fixNN.json`（1セル1ファイル）になり、標準出力は `{"checked":N,"mismatch":M}`。fix があれば同じ要領で書き直す。
       書く内容の決まり:
       見送り理由〜精度メモ（N〜R列）には書かない。既存の行の書き直し（A:L・S:AE）は M 列に触れない（営業の方が入れた対応状況を消さないため）。
       追加日時（Z列）は新しい行にだけこの実行の日時（受信日時と同じ書式）が入り、既存の行は前の値のまま。
       最終更新（AA列）は新しい行では追加日時と同じ値、既存の行では判定の中身（優先度・単価・判定理由・交渉ポイント・確認事項・判定の理由）が前と違うときだけこの実行の日時になる。
+      出力の `noted` は、判定し直さない今の行の「確認事項」（S列）に付け直した注記の数（稼働開始が変わって案件の開始が早すぎる・面談の予定日が過ぎた。`src/ses/rowNotes.ts`）。書き込みは `writes/` に入るので、S列も読み戻す。最終更新は変えない
       前回優先度（AB列）は優先度が変わったときの前の優先度（`plan.json` の値をそのまま書く）。
       案件IDが変わっても同じメール（要員・営業元メール・件名・受信日時30分以内）の行は `plan.json` の `rekeyed`（付け替えた行数。実行ログに書く）として、同じ行に新しい ID で書き直される（行は増えない）
    4. 期限切れの控え: `deleteIds` の行のうち、削除の直前の読み直しでも人の入力が空のものを、消す前に「期限切れ」タブの最後に足す
+      「最後」は値の入った最後の行の次（A 列を読んで決める）。タブの器の行数（gridProperties.rowCount）は空の行を含むので使わない（2026/11/26 に器の最後の次へ足して位置を直した）。値は表計算の中で copyPaste（PASTE_VALUES）で写し、手で写し直さない。続けて受信日時〜最終更新（Y:AA 列）だけ copyPaste（PASTE_FORMAT）で書式も写す（値だけだと日付が数値で見える。「クローズ済み」へ移す行も同じ）
       （`plan.json` の `dropRows` が元の行の値。タブが無ければ「全体」の1行目と同じ見出し・見出しの行と左4列を固定で作り、空なら見出しも書く）。
       「期限切れ」の行数が `SALES_EXPIRED_KEEP`（既定3000。0 で上限なし）を超えたら、古い行（上の行）から消す。足した行は「全体」から消す（次の 5.）。
       足すのに失敗したら、その行は「全体」からも消さない
@@ -179,6 +193,7 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
    「精度集計」（A1 に summary）・要員のタブ（1行目に header、A2 に formula）を書く。新しい要員のタブは既存の要員のタブを複製して作る
 8. 書いた後に「全体」の ID 列と件数・「精度集計」を読み戻して確かめる（値の照合では受信日時の列（添字24）・追加日時の列（添字25）・最終更新の列（添字26）は除く。前回優先度は添字27、判定の理由は案件詳細の右（添字29）、ID は最後（添字30＝AE列））
 9. `PHASE=labels` を実行し、判定と営業の評価をラベルストア（`SES_LABELS_DIR`、スクラッチパッドの `labels/`）に足す。同じ組は2回書かれない。出力の件数を実行ログに書く
+   `PHASE=labels`・`PHASE=score`・`ses:eval:labels`・`ses:labels:sheet` には必ず `SES_LABELS_DIR` を付ける（付け忘れると既定の `data/ses-labels/` に空のストアから書かれ、件数がこの回の分だけになる。出力の `store.pairs` が前の回より大きく減っていたら付け忘れを疑う）
    `SES_LABELS_DIR/fb_exclude_ids.json` にある行 ID（まとめて見送りにした行など）は、営業の評価として取り込まない（出力の `fbExcluded`）。3b の件数も、その行に見送り理由・精度チェックが無いので増えない
 10. ラベルの控えは表計算に置く（Drive の `create_file` は担当が中身を写して送るため写し間違いが起き、`fileSize` 以外に確かめる手段が無い）。
     控えの表計算の ID は Routine の指示文で渡す。シート名は既定 `ラベル控え`（A 列だけを使う）。
@@ -287,3 +302,60 @@ Claude Code の定期実行（Routine）が、APIキーの代わりに抽出とA
 定期実行が自分で開始時刻を変えることはしない（直近の所要時間を最後の報告に書き、見直しは人が決める）。
 
 失敗して途中で止まったときも、分かったところまでを1行残す（対象の終わりは、最後まで取り込めたチャンクの受信時刻にする。次の回がそこから続ける）。
+
+## 6. 外部マッチ（試行 2026/11/20〜。11/27 にユーザーの判断で継続）
+
+提携先の要員メールの要員 × すでに抽出した他社の案件を、少数だけ AI 判定して営業リストの別タブ「外部マッチ」に足す試行。「全体」タブには混ぜない。
+
+1. 抽出（手順1）: 要員メール（kind=engineer）も `extraction.engineers` を埋める（本番の要員の項目の形。所属・商流・再委託の条件の原文は `businessFlow`、無ければ空文字）。`extraction` が無い行は無視される。
+1b. **片付け（毎回、`ext_prep` と外部マッチの書き込みの前）**: 営業が閉じた行・手を付けないまま古くなった行を「外部マッチ_控え」タブへ移す。
+   1. 「外部マッチ」の A1:AE を `ext_sheet.json`、「外部マッチ_控え」の A1:AF を `ext_archive.json`（どちらも `{"values": [[見出し…], …行]}`）に読む。控えのタブが無ければ、見出し（`src/ses/external/tidy.ts` の `EXT_ARCHIVE_HEADER`＝`EXT_HEADER` ＋ AF「控えた理由」）で作る
+   2. `PHASE=ext_tidy` → `ext_tidy.json`（`archiveRows`・`deleteRowsDesc`・`appendValues`・`ids`・`counts`・`kept`）。移すのは、対応状況が「見送り」「クローズ」の行、見送り理由「募集終了」の行と同じ案件の未着手で人の入力が無い行（募集終了）、未着手（空も含む）で人の入力（見送り理由・担当営業・メモ・精度チェック・精度メモ）がすべて空のまま追加日時から `EXT_KEEP_HOURS`（既定72、0で期限切れにしない）時間以上たった行（期限切れ）、残りのうち同じ案件（案件名が同じで勤務地が違わない）が `EXT_MAX_PER_PROJECT`（既定3人、0で上限なし）を超えた分（人数の上限。営業が手を付けた行は枠を使うが移さない。優先度→必須の△が少ない→尚可の○が多い→単価差→新しさの順に残す）。提案済・面談調整・面談済・成約の行と、追加日時が読めない行は残す
+   3. `appendValues` を控えのタブの下に足し、読み戻して ID と行数を確かめる。**確かめられるまで行を消さない**。営業の入力列は書き換えない（行ごと値を写すだけ）
+   4. 「外部マッチ」の `deleteRowsDesc` の行を、並びのとおり下から `deleteDimension` で消す
+   5. 「外部マッチ」と「外部マッチ_控え」を読み直して `ext_sheet.json`・`ext_archive.json` を作り直す（`ext_existing_ids.json` も読み直した値から作る）。控えの ID は `ext_prep` が候補に戻さず、`ext_final` は控えの No の最大より後ろから採番する
+2. `PHASE=prep` のあとに `PHASE=ext_prep`（`RUN_DIR` は同じ）。入力は任意で、無ければ空として扱う:
+   - `ext_existing_ids.json`: シートの「外部マッチ」タブの ID 列（`ext_<要員ID>_<案件ID>`）の配列。読み戻した値から作る
+   - `ext_state.json`: `{"addedToday": n}`（今日 JST にすでに判定した組の数）
+   - `ext_sheet.json`（「外部マッチ」タブの値。見出しの「要員」「要員の営業元メール」「案件名」で列を引く）があれば、シートにある同じ人（イニシャルは記号違い・先頭一致の GW と GWQ も同じ、送信元ドメインが同じ）×同じ案件名の組は、要員メールの再送で要員IDが変わっても選ばない。外した数は出力の onSheetSamePerson、同じ回の中で同じ人×同じ案件名が複数あって1つだけ残した数は samePersonInRun
+   - 前の回（`EXT_ENGINEER_LOOKBACK_DAYS` 日以内の run_*）の `ext/pairs.json`・`ext/meta.json` を読み、前の回までに判定した同じ要員×同じ案件名（記号・空白・全角半角の違いは同じとみなす）の組は、再送で案件IDが変わっても選ばない。外した数は出力の judgedBefore
+   - 出力は `<RUN_DIR>/ext/` の `pairs.json`（キー＝要員キー `X…`）・`system_<キー>.txt`・`meta.json`。標準出力の要約: engineers・projects・restrictedEngineers・restrictedProjects・sameAgent・samePerson・judgedBefore・candidates・selected・pairsByKey
+   - 再委託・転売の制限（再委託不可・貴社まで・貴社社員まで・プロパーのみ・エンド直のみ など。「1社先まで」だけなら外さない）がある要員・案件、同じ営業元の組は組にしない。1人の要員・1件の案件につき 2 組まで
+   - 案件の文（題名・商流・詳細）に派遣の契約形態（派遣契約・派遣前提・紹介予定派遣・派遣案件など）があれば外部マッチの対象にしない（他社の要員を派遣で出すと二重派遣になるため。「派遣ではありません」「派遣不可」「派遣元」は外さない。自社要員の照合には影響しない）。再委託の制限の語に「要員」「人材」「技術者」「エンジニア」も含む（「御社要員まで」など）
+   - 商流の段数も照合する（`resale.ts` の `projectAllowedDepth` / `engineerDepth`）。案件の「貴社1社先まで」「一社先まで」は許す段数1、「2社先まで」は2。要員は提携先の社員・個人事業主が1段、「1社先」「BP」「協力会社」などが2段、「2社先」が3段で、要員の段数が案件の許す段数を超える組は外す（要約の `depthExceeded`）。どちらかが読めない・「BPは支援費を相談」など相談で可の案件は外さない。「所属：御社雇用の方」「貴社雇用者に限る」は再委託の制限（こちらの雇用者のみ）として外し、「貴社1社先の社員または貴社直個人まで」は許す段数1・1社先は社員のみと読んで、「弊社直個人事業主」「弊社登録個人事業主」など個人事業主の要員（1社先の個人）は外す（`depthExceeded` に数える。他社の正社員は外さない）。「貴社1社先社員、または貴社個人事業主まで」（「の」なし）も同じ読み。「貴社社員様・貴社個人事業主様まで」「貴社所属の個人事業主まで」「御社所属【正社員】まで」「貴社プロパー様」「貴社正社員希望」「貴社迄」は、後ろに「1社先は支援費」の許可が無ければこちらの直接の人だけ（1社先不可）として案件ごと外す（`restrictedProjects`。「貴社まで直接ご提案ください」など連絡先の文は当てない）。要員の所属は「一社先正社員」（段数2・社員）、「1社先個人事業主」「一社先個人事業主」（個人）も読む
+   - 同じ人の重複は、送信元ドメイン・イニシャル・希望単価が一致し、年齢と場所は両方に値があれば一致するものを同じ人とし（片方が空なら比べない。ドメイン・イニシャル・希望単価のどれかが空なら別人）、一番新しい要員メールの1人だけ残す
+   - 営業が一目で見送る組は `src/ses/external/hardRules.ts` の決まりごとで先に外す（外国籍不可×外国籍の要員・常時稼働でない要員×稼働の減を許さない案件・フルリモート希望の要員×月1〜2回より多い出社が要る案件（`src/ses/remoteFit.ts`。月1回・初日・緊急時だけの出社は合うとみなし、要員が「週2まで可」などと書いていればその日数まで通す。「優先」「相談可」は外さない）・案件の年齢上限を超える要員・フルリモートでない案件の勤務地と別の地方に住む要員 `area`。不明は外さない）。同じ会社の別の営業担当が別メールで送ってきた同じ要員（送信元ドメイン・イニシャル・年齢・希望単価・最寄駅（無ければ居住地）がすべて一致）は、要員メールの受信が新しい1人だけを残し、外した数を要約の `samePerson` に出す。要約の `hardExcluded`（国籍・稼働率・リモート・ハイブリッド・年齢・area ごとの数）、`ext_final` では判定後にも当たれば落とし `hardDropped`
+3. 判定は、要員キーを4つずつまとめて1担当にする（1組ずつ担当を立てると1組あたり約8万トークンかかるため）。`ext/` に外部マッチ用の判定の指示（キーごとに `system_<キー>.txt` を読み直し、全要素を判定して `jparts/<キー>_0.json` に書く）を置き、`runDir=<RUN_DIR>/ext` で起動する。結果を `ext/judged_<キー>.json` にまとめる。
+   - 再委託の制限には「貴社社員・個人事業主まで」「貴社正社員、フリーランスまで」のように社員の後ろに並べ書きが続く形も含む。要員が「ハイブリッド以上希望」「リモート併用希望」など在宅のある働き方を必須としているのに案件が「フル出社」「リモート不可」などの組は `hybrid` として外す（「出社も可」「できれば」など任意の文・不明は外さない）
+   - 組は、案件単価−希望単価が `PROPER_HIGH_RATE_GAP_MAN`（既定15万）未満の組を先に、以上の組を後ろに並べてから上限で採る（判定後に高単価×必須△で落ちる無駄を減らす。0 なら並べ替えない）
+4. `PHASE=ext_final`: 入力は `ext_sheet.json`（`{"values": [[見出し…], …行]}`＝「外部マッチ」タブの今の値。タブが無い・空なら見出しだけとして扱う）。出力は `ext_writes.json`（`[{range, values}]`）と `ext_notify.json`。要約は judged・appended・A・B・dropped・hardDropped・highRateDropped。必須に○（経験あり）が1つも無い組（すべて△・年数不足）は載せない。`ext_final` は判定ファイルの欄の型（都道府県に配列・気になる点に文字列など）を集計の前に直し、直した件数を `normalized` に出す。
+   - 案件単価（上限、無ければ下限）が要員の希望より `PROPER_HIGH_RATE_GAP_MAN`（既定15万円、0で無効）以上高いのに、必須に△（近い経験）か年数不足がある組は、自社要員の営業リストと同じ基準で載せない（`highRateDropped`）
+   - 行を作る前に `src/ses/external/screen.ts` の絞り込みを上から順に当て、当たった組は載せない。数は要約の `screened`、組の一覧は `ext_screened.json`。単価不明のまま載せた数は `rateUnknown`
+   - 判定の結果に頼らない規則（必須の△の数以外）は `ext_prep` でも同じ関数で先に当て、AIに読ませない。数は `ext_prep` の要約の `preScreened`
+   - 絞り込みを通った組は、今の行と合わせて同じ案件に `EXT_MAX_PER_PROJECT` 人まで載せる。載せなかった数は `overCap`（`ext_screened.json` の `projectCap`）、新しい人に押し出された今の行の数は `displaced`（次の回の `ext_tidy` が控えへ移す）
+   - 単価の欄が無く文の中にだけ「目安60万」のように書かれた単価も読む（`src/ses/textRate.ts`。年収・総額・日額などは読まない）
+   - `ext_notes.json`（`[{range, values}]`、件数は `notes`）: 面談の予定日が過ぎた今の行の「確認すること」（L列）。**`ext_writes.json` と一緒に書き、L列を読み戻して確かめる**
+     - `rateGap` 両方の単価が分かる組で差が15万円以上／`lecturer` 案件名に「講師」／`gender` 案件の性別の指定と要員メールの性別が違う／`weakRequired` 必須の△が2つ以上／`noBody` 本文も勤務地も無い／`noTerms` 必須スキルも単価も書かれていない（1行広告で案件名の語だけを必須に拾ったものを含む）／`commute` 片道の見込みが90分超／`duplicate` 今の行・控え・同じ回に同じ人（イニシャルの逆順も）×同じ案件名がある（イニシャル不明同士は、要員の所属の会社と希望単価も分かって同じときだけ）
+     - 本体が目で見て外すのは、残った行の「必須の経験なし」と「在宅希望との食い違い」だけ
+   - 優先度は「A 提案推奨」（提案推奨で必須が全部○）と「B 条件交渉」（条件付き、または必須に△・年数不足）。必須に×がある組・見送りは載せない
+   - 既存の行の人の入力列には触れない（追記だけ）。No はこのタブで 1 から
+5. 書き込み: タブ「外部マッチ」が無ければ、見出し（`extHeaderRow()` ＝ `src/ses/external/sheet.ts` の `EXT_HEADER`、31列 A〜AE。「メモ」の直後に人が入力する「精度チェック」「精度メモ」がある）で作る。`ext_writes.json` の各要素を `update_values` で書き、書いたあと ID 列を読み戻して確かめる。書き込みは新しい行だけで、新しい行の「精度チェック」「精度メモ」は空で書いてよい（既存の行の人の入力列には書かない）。営業の評価（精度チェック ◎○△×）を外部マッチでもラベルとして使えるようにするのは今後の課題（今回はやらない）。
+   外部マッチの1行は5〜8KBあり、書き込みの担当に写させると止まるか1文字ずつずれるため、本体が `ext_writes.json` の値を `json.dumps(..., ensure_ascii=True)` で出したものをそのまま `update_values` に渡して書く（2026/11/26 から。担当に任せない）。
+   書いた後に「外部マッチ」の A1:AE<最終行> を読み戻し、`npm run ses:trial:writeplan -- verify-ext <RUN_DIR> <読み戻しのファイル>` で照合し、違うセルは wf/extfixNN.json を書き直す。
+6. 通知: `appended` が 1 以上なら、`ext_notify.json` の No・優先度・要員（イニシャル）・案件名・単価をユーザーにプッシュ通知する。会社名・担当者名は載せない。
+7. 粗利の条件: 外部マッチの粗利（案件単価 − 要員の希望単価）の下限は、営業リストの隠しタブ `_運用` の「外部マッチの粗利下限（万円/月）」の値を読み、`PHASE=ext_prep` に `MIN_GROSS_MARGIN_MAN=<その値>` で渡す。「外部マッチの単価交渉の提案」が「しない」なら `ENABLE_NEGOTIATION=false` も渡し、下限未満の組は載せない。値はリポジトリ・実行ログ・報告に書かない
+   （自社要員の単価不足の許容は `PROPER_RATE_TOLERANCE_MAN`（既定5万円）のまま。要員リストの単価は売値＝必要な案件単価）
+8. 環境変数: `EXT_PER_RUN`（1回に判定する組の上限。既定 16）・`EXT_DAILY_CAP`（1日 JST に新しく判定する組の上限。既定 60。ユーザーの判断 2026/11/20）。**2026/11/25 14:48 の回から、ユーザーの判断で上限を外す（11/27 の継続の判断のあとも外したまま。戻すときはユーザーが決める）**（`EXT_PER_RUN=100000 EXT_DAILY_CAP=100000` を `PHASE=ext_prep` に付けて実行する。0 は「判定しない」の意味なので使わない）・`EXT_ENGINEER_LOOKBACK_DAYS`（要員メールを遡る日数。既定 7）。
+9. 試行は当初 11/27 までだったが、11/27 にユーザーの判断で続ける（終わりの日は決めていない。止めるときは ext 系の段を回さない）。
+
+## 6b. 人を探す（2026/12/22〜。ユーザーの依頼）
+
+営業が営業リストの「人を探す」タブに書いた案件（1行1件）に合う要員を、抽出済みの要員メールから探して「人を探す_結果」タブに載せる。列の並びは `src/ses/find/find.ts` の `FIND_HEADER`（A〜Q）・`FIND_RESULT_HEADER`（A〜Y）。状況が「募集中」の行だけを探し、「終了」・空は探さない。`PHASE=prep` のあとに行う（今回届いた要員も対象にするため）。全体の見送り（未着手がたまった回）では行わない。
+
+1. 「人を探す」A1:Q200 を `find_sheet.json`、「人を探す_結果」A1:Y の最後までを `find_results.json`（どちらも `{"values": […]}`）に読む。前の回の `find_state_after.json` があれば `find_state.json` に写す。「募集中」の行が無ければここで終わる
+2. `PHASE=find_prep` → `find/req_<受付No>.json`・`find/plan.json`・`find_state_after.json`。要約の `toJudge` が、AI が読む候補のある受付No
+3. `toJudge` が空でなければ `ses-find-judge.js` を `{runDir, nos}` で起動する（1案件1担当。sonnet）。元のメールを読むだけで、`find/judged_<受付No>.json` を書く
+4. `PHASE=find_final` → `find_writes.json`（`[{range, values}]`）。`missing` は判定の無かった案件で、何も書かず次の回で探し直す
+5. `find_writes.json` を本体が `update_values` で書き、読み戻して照合する。書く前に「人を探す」の A:N を読み直し、行が動いていたら `find_sheet.json` を作り直して 2 からやり直す（機械の列は行番号で書くため）。営業の入力列（「人を探す」A〜M、「人を探す_結果」N・O と既存の行の M）には書かない。結果タブの行が足りなければ `appendDimension` で足す
+6. 新しく載せた人数を、受付No ごとに最後の報告と実行ログの改善の欄に書く（要員の名前・会社名は書かない）。メールは送らない
+

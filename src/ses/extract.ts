@@ -7,7 +7,7 @@ import { inflateSync } from 'zlib';
 import { generateJson, generateJsonWithDocuments, type GenOptions, type PdfDocument } from '../llm/index.js';
 import { LlmOutputError, isTruncationError } from '../llm/errors.js';
 import { estimateCallJpy } from '../llm/pricing.js';
-import { isDemo, extractModel, collectDays, healMaxAttempts, extractModelFallbackActive, logRedact } from './config.js';
+import { isDemo, extractModel, collectDays, healMaxAttempts, extractModelFallbackActive, logRedact, attachmentMaxParts } from './config.js';
 import { withExtractModelFallback } from './extractModelFallback.js';
 import { healLlmCall, type HealAttempt } from './heal/retry.js';
 import { recordFailure, recordSuccess } from './heal/quarantine.js';
@@ -17,6 +17,7 @@ import { normalizeSkills, normalizeRequirementLists, requirementMembers, SKILL_I
 import { tallySkillTokens } from './skillStats.js';
 import { normalizePrefecture, isFullRemoteLocation, coarseResidence } from './prefecture.js';
 import { normalizeRate, type RateUnit } from './pricing.js';
+import { rateFromText } from './textRate.js';
 import { jstDateOf, resolveItemDate, PAST_TOLERANCE_DAYS } from './dates.js';
 import { EXPECTED_EXTRACTIONS } from './fixtures/expectedExtractions.js';
 import { sanitizeListItem } from '../database/mapping.js';
@@ -25,6 +26,7 @@ import { toInitials } from './pii.js';
 import { PHASES, ROLES, sanitizeProjectLevel, hasLevelRequirement } from './level.js';
 import { capSubject } from '../collectors/email.js';
 import { looksLikeInjection, dataSafe } from './injection.js';
+import { withListPageLine } from './mail/htmlText.js';
 import type { SesRawMail, ExtractedItem, Project, Engineer, RemoteOption, ReplyTarget } from '../types/index.js';
 
 export { validIsoDate } from './dates.js';
@@ -41,6 +43,7 @@ export const EXTRACT_SYSTEM = `あなたはSES（システムエンジニアリ�
 
 抽出のルール:
 - 1通のメールに複数の案件・複数の要員が記載されている場合は、それぞれを配列の別要素として抽出してください
+- title（案件名）は、本文や添付の【案件名】・案件名の欄・件名に書かれた名前を使います。表の列番号・シート名・「営業中案件」のような一覧の題名・送り主の会社名から作らないでください。名前が書かれていなければ、作業内容の要点から20文字程度で付けます
 - 単金（金額）は原文の単位をそのまま rateUnit / desiredRateUnit で指定してください
   （万円/月表記は manYenPerMonth、円/時給表記は yenPerHour、円/日・日額表記は yenPerDay、円/月表記は yenPerMonth、「700千円」のような千円表記は thousandYenPerMonth）
 - 金額の書かれ方と値: 「〜85万円」「〜75万円程度」「100万円（超える場合は要相談）」は rateMax のみ。「60万円」のような単一の金額は
@@ -89,6 +92,7 @@ export const EXTRACT_SYSTEM = `あなたはSES（システムエンジニアリ�
 - 案件の businessFlow（商流メモ）には、参画の条件を原文の言い回しのまま入れてください: 商流・再委託の範囲（貴社社員まで／貴社1社先まで など）、
   所属・雇用形態（個人事業主・フリーランスの可否）、外国籍の可否と日本語の条件、年齢の条件（「年齢：〜45歳」「30代前半まで」など）、
   面談回数、精算幅。見出しの無い一覧でも、これらの語が書かれた行は businessFlow に含めてください（条件はコードで照合します）
+- 要員の businessFlow（所属・商流メモ）には、所属・商流・再委託の条件を原文の言い回しのまま入れてください（「貴社社員まで」「再委託不可」「プロパーのみ」「個人事業主」など。無ければ空文字）
 - 案件情報も要員情報も含まれないメール（雑談・事務連絡等）の場合は projects, engineers とも空配列にしてください
 - 営業元の会社名・担当者名・メールアドレスは、記載があれば必ず抽出してください（紹介メールの宛先に使用します）
 - 要員の displayName はイニシャルだけにしてください（例: "K.S."）。フルネームが書かれていても出力しないでください。
@@ -203,6 +207,7 @@ const ENGINEER_ITEM_SCHEMA = {
     agentCompany: { type: 'string' },
     agentContact: { type: 'string' },
     agentEmail: { type: 'string' },
+    businessFlow: { type: 'string' },
   },
   required: [
     'displayName',
@@ -220,6 +225,7 @@ const ENGINEER_ITEM_SCHEMA = {
     'agentCompany',
     'agentContact',
     'agentEmail',
+    'businessFlow',
   ],
 } as const;
 
@@ -276,6 +282,8 @@ export interface RawEngineer {
   agentCompany: string;
   agentContact: string;
   agentEmail: string;
+  // 所属・商流・再委託の条件の原文（外部マッチで転売不可の要員を外すのに使う）。古い抽出結果には無いことがある
+  businessFlow?: string;
 }
 
 export interface RawExtraction {
@@ -510,7 +518,8 @@ function withInjectionFlag(items: ExtractedItem[], suspected: boolean): Extracte
 // （AIが読まない部分は照合しても意味がなく、上限の無い本文・添付を正規表現にかけると1通で実行時間を使い切らせられる）
 function mailText(mail: SesRawMail): string {
   const attachments = cappedAttachmentTexts(mail).parts.map((p) => p.text);
-  return `${capSubject(mail.subject)}\n${capText(mail.body, MAX_BODY_CHARS).text}\n${attachments.join('\n')}`;
+  const more = continuationMails(mail).mails.map((m) => m.attachments[0]?.text ?? '');
+  return `${capSubject(mail.subject)}\n${capText(mail.body, MAX_BODY_CHARS).text}\n${[...attachments, ...more].join('\n')}`;
 }
 
 // 指示の検知の対象。抽出のAIに渡す差出人・返信先の表示名と添付のファイル名も含める（本文以外に書かれた指示も確かめる）
@@ -643,22 +652,106 @@ function capText(s: string, max: number): { text: string; truncated: boolean } {
   return s.length > max ? { text: `${s.slice(0, max)}\n…（長いため以降を省略）`, truncated: true } : { text: s, truncated: false };
 }
 
-// テキスト化した添付を、1件・合計の上限で切ったもの（抽出の入力と、指示の検知・単金の原文照合で同じ範囲を使う）
-function cappedAttachmentTexts(mail: SesRawMail): { parts: Array<{ filename: string; text: string }>; truncated: boolean } {
+// テキスト化した添付を、1件・合計の上限で切ったもの（抽出の入力と、指示の検知・単金の原文照合で同じ範囲を使う）。
+// covered は添付ごとに最初の1回で読んだ文字数（続きはここから分けて読む）
+function cappedAttachmentTexts(mail: SesRawMail): { parts: Array<{ filename: string; text: string }>; truncated: boolean; covered: number[] } {
   let truncated = false;
   let remaining = MAX_ATTACHMENT_TOTAL_CHARS;
   const parts: Array<{ filename: string; text: string }> = [];
+  const covered: number[] = [];
   for (const a of mail.attachments.filter((x) => x.text)) {
     if (remaining <= 0) {
       truncated = true;
-      break;
+      covered.push(0);
+      continue;
     }
-    const capped = capText(a.text ?? '', Math.min(MAX_ATTACHMENT_CHARS, remaining));
+    const max = Math.min(MAX_ATTACHMENT_CHARS, remaining);
+    const capped = capText(a.text ?? '', max);
     truncated ||= capped.truncated;
     remaining -= capped.text.length;
+    covered.push(Math.min((a.text ?? '').length, max));
     parts.push({ filename: a.filename, text: capped.text });
   }
-  return { parts, truncated };
+  return { parts, truncated, covered };
+}
+
+// 分けて読むとき、切れ目の行を次の部の先頭から読み直すために戻る最大の文字数（表の1行がこれより長ければ切れ目でそのまま分ける）
+const PART_LINE_BACKTRACK = 2000;
+
+// 長い文字を start から max 文字ずつ、最大 count 部に分ける。切れ目は直前の改行まで戻し、途中で切れた行を次の部で丸ごと読む。
+// rest は読み残した文字があるか
+export function splitTextParts(text: string, start: number, max: number, count: number): { parts: string[]; rest: boolean } {
+  const parts: string[] = [];
+  let pos = start;
+  while (pos < text.length && parts.length < count) {
+    const nl = pos > 0 ? text.lastIndexOf('\n', pos - 1) : -1;
+    const from = nl >= 0 && nl >= pos - PART_LINE_BACKTRACK ? nl + 1 : pos;
+    parts.push(text.slice(from, from + max));
+    pos = from + max;
+  }
+  return { parts, rest: pos < text.length };
+}
+
+// 長い添付の文字を、最初の1回で読んだ範囲（先頭 MAX_ATTACHMENT_CHARS 文字）と続きの部に分けたもの（試運転の ses:trial:raw も同じ分け方）
+export function attachmentTextParts(text: string, maxParts = attachmentMaxParts()): { parts: string[]; rest: boolean } {
+  const first = text.slice(0, MAX_ATTACHMENT_CHARS);
+  const more = splitTextParts(text, first.length, MAX_ATTACHMENT_CHARS, Math.max(0, maxParts - 1));
+  return { parts: [first, ...more.parts], rest: more.rest };
+}
+
+// 続きの部の抽出に添える本文の先頭（営業元・単価の注記など、添付だけでは分からない文脈のため）
+const CONTINUATION_BODY_CHARS = 1500;
+
+// 長い添付の続きを読むための、本文の先頭と添付の続き1部だけのメール（1通あたり最初の1回を含めて attachmentMaxParts() 回まで）。
+// rest は回数の上限で読み残した添付があるか
+function continuationMails(mail: SesRawMail): { mails: SesRawMail[]; rest: boolean } {
+  const budget = attachmentMaxParts() - 1;
+  const mails: SesRawMail[] = [];
+  let rest = false;
+  if (budget <= 0) return { mails, rest: cappedAttachmentTexts(mail).truncated };
+  const { covered } = cappedAttachmentTexts(mail);
+  const body = capText(mail.body, CONTINUATION_BODY_CHARS).text;
+  mail.attachments
+    .filter((x) => x.text)
+    .forEach((a, i) => {
+      const text = a.text ?? '';
+      const start = covered[i] ?? 0;
+      if (start >= text.length) return;
+      const left = budget - mails.length;
+      const split = splitTextParts(text, start, MAX_ATTACHMENT_CHARS, Math.max(0, left));
+      rest ||= split.rest;
+      split.parts.forEach((part, k) => {
+        mails.push({
+          ...mail,
+          body,
+          attachments: [{ filename: `${a.filename.slice(0, 200)}（続き ${k + 1}）`, mimeType: a.mimeType, data: '', text: part }],
+        });
+      });
+    });
+  return { mails, rest };
+}
+
+// 続きの部で、切れ目の行を読み直したために同じ案件が2度出たものを除く（案件名・単金・勤務地が同じ）
+function projectKey(p: RawProject): string {
+  return [String(p.title ?? '').replace(/\s+/g, ''), p.rateMin, p.rateMax, String(p.location ?? '').replace(/\s+/g, '')].join('|');
+}
+
+function mergeExtractions(first: RawExtraction, more: RawExtraction[]): RawExtraction {
+  const seen = new Set(first.projects.map(projectKey));
+  const projects = [...first.projects];
+  const engineers = [...first.engineers];
+  let injectionSuspected = first.injectionSuspected === true;
+  for (const m of more) {
+    for (const p of m.projects ?? []) {
+      const k = projectKey(p);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      projects.push(p);
+    }
+    engineers.push(...(m.engineers ?? []));
+    injectionSuspected ||= m.injectionSuspected === true;
+  }
+  return { ...first, projects, engineers, injectionSuspected };
 }
 
 interface PreparedMail {
@@ -740,8 +833,9 @@ function genOptions(attempt: HealAttempt | undefined): GenOptions {
 function estimateExtractionJpy(mail: SesRawMail, attempt: HealAttempt, truncated = false): number {
   const prepared = prepareMail(mail);
   const pdfTokens = prepared.documents.reduce((sum, d) => sum + Math.max(1, Math.round((d.dataBase64.length * 0.75) / 60_000)) * 3000, 0);
-  const inputTokens = EXTRACT_SYSTEM.length + prepared.user.length + pdfTokens;
-  const outputTokens = (truncated ? EXTRACT_MAX_TOKENS : 4000) * attempt.maxTokensFactor;
+  const parts = continuationMails(mail).mails.map((m) => prepareMail(m).user.length);
+  const inputTokens = EXTRACT_SYSTEM.length * (1 + parts.length) + prepared.user.length + parts.reduce((a, b) => a + b, 0) + pdfTokens;
+  const outputTokens = (truncated ? EXTRACT_MAX_TOKENS : 4000) * attempt.maxTokensFactor * (1 + parts.length);
   return estimateCallJpy(attempt.model ?? extractModel(), inputTokens, outputTokens);
 }
 
@@ -767,11 +861,16 @@ async function extractFromMail(mail: SesRawMail, attempt?: HealAttempt): Promise
       `mail ${mail.id}: 添付PDF${prepared.skippedPdfs.length}件を送らずに抽出します（${[...new Set(prepared.skippedPdfs)].join('・')}）`,
     );
   }
-  if (!attempt && prepared.truncated && !logRedact()) console.log(`SES抽出: mail ${logId(mail.id)} は本文・添付が長いため一部を省略して抽出します`);
+  const continuation = continuationMails(mail);
+  const bodyTruncated = mail.body.length > MAX_BODY_CHARS;
+  if (!attempt && !logRedact()) {
+    if (continuation.mails.length > 0) console.log(`SES抽出: mail ${logId(mail.id)} は添付が長いため${continuation.mails.length + 1}回に分けて抽出します`);
+    if (bodyTruncated || continuation.rest) console.log(`SES抽出: mail ${logId(mail.id)} は本文・添付が長いため一部を省略して抽出します`);
+  }
 
   let usedDocuments = prepared.documents.length > 0;
   // 抽出モデルが退役・提供終了で使えなければ、判定用モデルに切り替えて呼び直す（extractModelFallback.ts）
-  const parsed = extractLlmOverride ? await extractLlmOverride(mail, attempt) : await withExtractModelFallback(genOptions(attempt).model ?? extractModel(), async (model) => {
+  const first = extractLlmOverride ? await extractLlmOverride(mail, attempt) : await withExtractModelFallback(genOptions(attempt).model ?? extractModel(), async (model) => {
     const opts = { ...genOptions(attempt), model };
     try {
       const documents = usedDocuments ? prepared.documents : [];
@@ -784,6 +883,18 @@ async function extractFromMail(mail: SesRawMail, attempt?: HealAttempt): Promise
       return generateJson<RawExtraction>(EXTRACT_SYSTEM, prepared.user, EXTRACT_SCHEMA, opts);
     }
   });
+  // 長い添付の続き（PDFは付けない）。1部でも失敗すればこのメールの抽出は失敗とし、自動修復・次回の実行で読み直す（一部の案件だけで処理済みにしない）
+  const more: RawExtraction[] = [];
+  for (const part of continuation.mails) {
+    more.push(
+      extractLlmOverride
+        ? await extractLlmOverride(part, attempt)
+        : await withExtractModelFallback(genOptions(attempt).model ?? extractModel(), (model) =>
+            generateJson<RawExtraction>(EXTRACT_SYSTEM, prepareMail(part).user, EXTRACT_SCHEMA, { ...genOptions(attempt), model }),
+          ),
+    );
+  }
+  const parsed = mergeExtractions(first, more);
 
   const text = mailText(mail);
   // PDFの中身はここでは読めないため、PDFを渡したときは単金の原文照合を省く（範囲の検証は常に行う）
@@ -791,7 +902,7 @@ async function extractFromMail(mail: SesRawMail, attempt?: HealAttempt): Promise
   const items: ExtractedItem[] = [
     ...parsed.projects.map((p, i) => ({
       kind: 'project' as const,
-      project: withDetail(buildProject(p, mail, i, numbers), projectExcerpt(mail.body, parsed.projects.map((x) => x.title), i)),
+      project: withDetail(buildProject(p, mail, i, numbers), projectExcerpt(mail.body, parsed.projects.map((x) => x.title), i), mail.listPageUrl),
     })),
     ...parsed.engineers.map((e, i) => ({ kind: 'engineer' as const, engineer: buildEngineer(e, mail, i, numbers) })),
   ];
@@ -904,11 +1015,28 @@ export function itemIdOf(kind: 'proj' | 'eng', mailId: string, index: number): s
   return hashId(kind, [mailId, kind, String(index)]);
 }
 
+// サブエージェントの出力は欄がずれて配列でない値（文字列など）が入ることがある。1件のために案件ごと落とさず、空として扱う
+function stringArray(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+}
+
+function skillYearsOf(v: unknown): Array<{ skill: string; years: number }> {
+  if (!Array.isArray(v)) return [];
+  return v.filter((s): s is { skill: string; years: number } => !!s && typeof s === 'object' && typeof s.skill === 'string' && typeof s.years === 'number');
+}
+
 // 抽出結果（LLMの出力）→ 案件。単金・日付の検証と補正はここで決定的に行う（numbers=null は原文照合を省く）
+// 単価の欄が空でも、条件の文に「目安60万程度」などと書かれていればその額を使う
+function ratesOf(raw: RawProject, numbers: Set<string> | null): { rateMin: number | null; rateMax: number | null } {
+  const rates = orderedRates(verifiedRate(raw.rateMin, raw.rateUnit, numbers), verifiedRate(raw.rateMax, raw.rateUnit, numbers));
+  if (rates.rateMin !== null || rates.rateMax !== null || raw.rateMin !== null || raw.rateMax !== null) return rates;
+  return rateFromText(raw.businessFlow ?? '') ?? rates;
+}
+
 export function buildProject(raw: RawProject, mail: SesRawMail, index: number, numbers: Set<string> | null): Project {
   const { required: requiredSkills, preferred: preferredSkills } = normalizeRequirementLists(
-    requirementItems(raw.requiredSkills),
-    requirementItems(raw.preferredSkills),
+    requirementItems(stringArray(raw.requiredSkills)),
+    requirementItems(stringArray(raw.preferredSkills)),
   );
   // 未知語の集計（営業元の会社名・担当者名・メールアドレスと同じ語は人名・社名の混入として数えない）
   tallySkillTokens(requirementMembers([...requiredSkills, ...preferredSkills]), [raw.agentCompany, raw.agentContact, raw.agentEmail]);
@@ -917,7 +1045,7 @@ export function buildProject(raw: RawProject, mail: SesRawMail, index: number, n
     title: raw.title,
     requiredSkills,
     preferredSkills,
-    ...orderedRates(verifiedRate(raw.rateMin, raw.rateUnit, numbers), verifiedRate(raw.rateMax, raw.rateUnit, numbers)),
+    ...ratesOf(raw, numbers),
     location: raw.location,
     prefecture: normalizePrefecture(raw.location),
     remote: raw.remote,
@@ -935,8 +1063,10 @@ export function buildProject(raw: RawProject, mail: SesRawMail, index: number, n
   };
 }
 
-function withDetail(project: Project, detail: string): Project {
-  return detail ? { ...project, detail } : project;
+// 案件詳細を付ける。一覧ページの URL があれば先頭に1行足す（詳細が空でもこの1行は入れる）
+export function withDetail(project: Project, detail: string, listPageUrl?: string): Project {
+  const d = withListPageLine(detail, listPageUrl);
+  return d ? { ...project, detail: d } : project;
 }
 
 const EXCERPT_MAX = 600;
@@ -947,10 +1077,12 @@ const EXCERPT_CUT_MARK = '…（以下略）';
 // 引用行（>）は除き、署名の区切り線で打ち切り、長すぎれば EXCERPT_MAX 文字で切る
 export function projectExcerpt(body: string, titles: string[], index: number): string {
   const lines = body.replace(/\r\n?/g, '\n').split('\n').filter((l) => !/^\s*>/.test(l));
+  // 空白を除いた行は1度だけ作る（分けて読んだ長い添付の一覧では、案件の数×行の数だけ照らすため）
+  const squashed = lines.map((l) => l.replace(/\s+/g, ''));
   const lineOf = (title: string, from: number): number => {
     const t = title.replace(/\s+/g, '');
     if (t.length < 4) return -1;
-    for (let i = from; i < lines.length; i++) if (lines[i].replace(/\s+/g, '').includes(t)) return i;
+    for (let i = from; i < lines.length; i++) if (squashed[i].includes(t)) return i;
     return -1;
   };
   let start = lineOf(titles[index] ?? '', 0);
@@ -980,7 +1112,7 @@ export function projectExcerpt(body: string, titles: string[], index: number): s
 // 案件のレベルの条件。年数は本文に現れる数値だけを通す（単金・年齢と同じく、照合の結果を左右する数値のため）
 function levelOf(raw: RawProject, numbers: Set<string> | null): { level?: Project['level'] } {
   const level = sanitizeProjectLevel({
-    skillYears: (raw.minYearsBySkill ?? []).map((s) => ({ skill: s.skill, years: sourceBacked(s.years, numbers) })),
+    skillYears: skillYearsOf(raw.minYearsBySkill).map((s) => ({ skill: s.skill, years: sourceBacked(s.years, numbers) })),
     totalYears: raw.minTotalYears === null || raw.minTotalYears === undefined ? null : sourceBacked(raw.minTotalYears, numbers),
     topPhase: raw.topPhase ?? null,
     role: raw.roleLevel ?? null,
@@ -1023,6 +1155,7 @@ export function buildEngineer(raw: RawEngineer, mail: SesRawMail, index: number,
     agentCompany: raw.agentCompany,
     agentContact: raw.agentContact,
     agentEmail: raw.agentEmail,
+    businessFlow: raw.businessFlow ?? '',
     sourceMailId: mail.id,
     receivedAt: mail.receivedAt,
     status: 'available',

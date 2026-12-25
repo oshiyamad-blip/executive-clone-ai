@@ -14,7 +14,8 @@ import { extractItems } from './extract.js';
 import { assessSkills, directSkillRate, impliedSkillNote, fmtMan, roundManDown, skillMatch } from './pricing.js';
 import { parseRequirements, skillCategory, techNamesIn } from './skillDict.js';
 import { defaultOwnRegion, isFullRemoteLocation, wideRegionOf } from './prefecture.js';
-import { livesOutsideMetro, projectRequiresMetroResidence } from './residence.js';
+import { excludedByGender } from './gender.js';
+import { excludedByResidence, livesOutsideMetro, projectRequiresKantoResidence, projectRequiresMetroResidence } from './residence.js';
 import { loadSkillEquivalences } from './skillEquiv.js';
 import { isTimingWithinGrace, isStartTooLate, ageLimitOf } from './match.js';
 import { INJECTION_REVIEW_REASON, OUTGOING_TEXT_REVIEW_REASON, unsafeOutgoingText } from './injection.js';
@@ -31,6 +32,8 @@ import {
   properRateToleranceMan,
   properInexperiencedStrict,
   properMaxStartWaitDays,
+  properMaxStartWaitMonths,
+  properGenderGate,
 } from './config.js';
 import { acceptsInexperienced } from './inexperienced.js';
 import { evaluateLevel } from './level.js';
@@ -95,12 +98,17 @@ export interface OwnMatchOptions {
   ignoreInexperiencedGate?: boolean;
   // 首都圏在住が条件（地方不可）の案件 × 首都圏の外に住む社員の除外を掛けない（除外した組の数を数えるため）
   ignoreMetroGate?: boolean;
-  ignoreStartWaitGate?: boolean; // 開始時期の待機の上限（PROPER_MAX_START_WAIT_DAYS）を無視する（除外数を数えるため）
+  ignoreStartWaitGate?: boolean; // 開始時期の待機の上限（PROPER_MAX_START_WAIT_MONTHS / _DAYS）を無視する（除外数を数えるため）
 }
 
 // 「地方不可」の案件は、フルリモート・本人と同じ地方でも、1都3県の外に住む社員は組まない
 function excludedAsOutsideMetro(own: OwnEngineer, project: Project, opts: OwnMatchOptions): boolean {
-  return !opts.ignoreMetroGate && livesOutsideMetro(own.prefecture) && projectRequiresMetroResidence(project);
+  return !opts.ignoreMetroGate && excludedByResidence(own.prefecture, project);
+}
+
+// 案件の必須に性別の指定（「女性のみ」等）があり、サマリの性別が合わない社員は組まない（性別不明は通す。PROPER_GENDER_GATE で無効）
+function excludedByGenderGate(own: OwnEngineer, project: Project, _opts: OwnMatchOptions): boolean {
+  return properGenderGate() && excludedByGender(own.gender, project);
 }
 
 // IT 未経験の社員 × 未経験可の記載が無い案件は、AI判定に回さない（理由「IT未経験のため対象外（未経験可の記載なし）」。PROPER_INEXPERIENCED_STRICT で無効）
@@ -167,6 +175,7 @@ function evaluateOwnMatchDetailed(own: OwnEngineer, project: Project, now: Date,
   const ownRegion = wideRegionOf(own.prefecture) ?? defaultOwnRegion();
   if (!fullRemote && projectRegion && ownRegion && projectRegion !== ownRegion) return null;
   if (excludedAsOutsideMetro(own, project, opts)) return null;
+  if (excludedByGenderGate(own, project, opts)) return null;
   const locationOk = true;
 
   // 時期: どちらか不明なら通過(緩め)
@@ -176,7 +185,7 @@ function evaluateOwnMatchDetailed(own: OwnEngineer, project: Project, now: Date,
     : isTimingWithinGrace(project.startDate as string, own.availableFrom as string, now);
   if (!timingUnknown && !timingOk) return null;
   // 案件の開始が要員の稼働開始よりずっと後なら、待機が長く出るので外す（外部要員の突合 match.ts は変えない）
-  if (!timingUnknown && !opts.ignoreStartWaitGate && isStartTooLate(project.startDate as string, own.availableFrom as string, now, properMaxStartWaitDays())) return null;
+  if (!timingUnknown && !opts.ignoreStartWaitGate && isStartTooLate(project.startDate as string, own.availableFrom as string, now, { days: properMaxStartWaitDays(), months: properMaxStartWaitMonths() })) return null;
 
   // 金額: 案件単価 ≥ 必要案件単価。どちらか不明なら要確認。許容幅までの不足は単価交渉として残し、それを超える不足は除外
   const rate = projectRateMan(project);
@@ -301,16 +310,16 @@ export function inexperiencedSkippedCount(own: OwnEngineer[], projects: Project[
 export function metroResidenceSkippedCount(own: OwnEngineer[], projects: Project[], now = new Date()): number {
   let n = 0;
   for (const engineer of own.filter((o) => o.status === 'available' && livesOutsideMetro(o.prefecture))) {
-    for (const project of projects.filter((p) => p.status === 'open' && projectRequiresMetroResidence(p))) {
-      if (evaluateOwnMatchDetailed(engineer, project, now, { forJudge: true, ignoreMetroGate: true })) n += 1;
+    for (const project of projects.filter((p) => p.status === 'open' && (projectRequiresMetroResidence(p) || projectRequiresKantoResidence(p)))) {
+      if (excludedByResidence(engineer.prefecture, project) && evaluateOwnMatchDetailed(engineer, project, now, { forJudge: true, ignoreMetroGate: true })) n += 1;
     }
   }
   return n;
 }
 
-// 案件の開始が稼働開始より PROPER_MAX_START_WAIT_DAYS 日を超えて後なので、AI判定に回さなかった組の数（ほかのルールの足切りは通る組だけ数える）
+// 案件の開始が稼働開始から1か月（PROPER_MAX_START_WAIT_MONTHS。DAYS を設定すれば日数）を超えて後なので、AI判定に回さなかった組の数（ほかのルールの足切りは通る組だけ数える）
 export function startWaitSkippedCount(own: OwnEngineer[], projects: Project[], now = new Date()): number {
-  if (properMaxStartWaitDays() <= 0) return 0;
+  if (properMaxStartWaitDays() <= 0 && properMaxStartWaitMonths() <= 0) return 0;
   let n = 0;
   for (const engineer of own.filter((o) => o.status === 'available')) {
     for (const project of projects.filter((p) => p.status === 'open')) {

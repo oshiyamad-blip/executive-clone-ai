@@ -5,10 +5,15 @@ async function gemini(): Promise<typeof import('./gemini.js')> {
   return import('./gemini.js');
 }
 
+// claude CLI を呼ぶ実装も LLM_PROVIDER=claude-code のときだけ読み込む
+async function claudeCode(): Promise<typeof import('./claudeCode.js')> {
+  return import('./claudeCode.js');
+}
+
 export { LlmOutputError, isTruncationError } from './errors.js';
 export type { PdfDocument };
 
-// LLMプロバイダの抽象化。LLM_PROVIDER=anthropic（既定）| gemini で切替。
+// LLMプロバイダの抽象化。LLM_PROVIDER=anthropic（既定）| gemini | claude-code（Claude Code CLI＋サブスクの OAuth トークン）で切替。
 // これにより「APIを増やさず既存のGoogle/GWS環境（Gemini）で動かす」等が可能。
 
 export interface LlmMessage {
@@ -45,7 +50,9 @@ export async function generateText(
   opts: GenOptions = {},
 ): Promise<string> {
   const maxTokens = opts.maxTokens ?? 8192;
-  return provider() === 'gemini'
+  const p = provider();
+  if (p === 'claude-code') return (await claudeCode()).claudeCodeText(system, messages, maxTokens, opts);
+  return p === 'gemini'
     ? (await gemini()).geminiText(system, messages, maxTokens, opts)
     : anthropicText(system, messages, maxTokens, opts);
 }
@@ -59,7 +66,9 @@ export async function generateJson<T = unknown>(
   opts: GenOptions = {},
 ): Promise<T> {
   const maxTokens = opts.maxTokens ?? 16000;
-  return provider() === 'gemini'
+  const p = provider();
+  if (p === 'claude-code') return (await claudeCode()).claudeCodeJson(system, user, schema, maxTokens, opts) as Promise<T>;
+  return p === 'gemini'
     ? ((await gemini()).geminiJson(system, user, schema, maxTokens, opts) as Promise<T>)
     : (anthropicJson(system, user, schema, maxTokens, opts) as Promise<T>);
 }
@@ -74,7 +83,9 @@ export async function generateJsonWithDocuments<T = unknown>(
 ): Promise<T> {
   const maxTokens = opts.maxTokens ?? 16000;
   if (documents.length === 0) return generateJson<T>(system, user, schema, opts);
-  return provider() === 'gemini'
+  const p = provider();
+  if (p === 'claude-code') return (await claudeCode()).claudeCodeJsonWithDocuments(system, user, schema, documents, maxTokens, opts) as Promise<T>;
+  return p === 'gemini'
     ? ((await gemini()).geminiJson(system, user, schema, maxTokens, opts, documents) as Promise<T>)
     : (anthropicJsonWithDocuments(system, user, schema, documents, maxTokens, opts) as Promise<T>);
 }

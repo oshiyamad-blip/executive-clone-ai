@@ -70,8 +70,20 @@ export function parseAddressList(header: string): ParsedAddress[] {
 
 // "表示名 <addr>" でも素のアドレスでも、先頭の宛先のアドレス部分だけを小文字で取り出す（無ければ ''）
 export function addressOf(header: string): string {
-  return parseAddressList(header)[0]?.address ?? '';
+  const cached = addressCache.get(header);
+  if (cached !== undefined) return cached;
+  const address = parseAddressList(header)[0]?.address ?? '';
+  // 上限を超える長いヘッダは控えない（控えの鍵でメモリが膨らまないように）
+  if ((header?.length ?? 0) <= ADDRESS_HEADER_MAX_CHARS) {
+    if (addressCache.size >= ADDRESS_CACHE_MAX) addressCache.clear();
+    addressCache.set(header, address);
+  }
+  return address;
 }
+
+// 一次選抜は組ごとに同じヘッダを解釈するため控える（結果はヘッダの文字列だけで決まる）
+const addressCache = new Map<string, string>();
+const ADDRESS_CACHE_MAX = 50_000;
 
 // フリーメール・携帯キャリアのドメイン（個人の営業・フリーランスが使うため、同じドメインでも同じ会社・同じ送り主とはみなさない）
 const FREE_MAIL_DOMAINS = new Set([
