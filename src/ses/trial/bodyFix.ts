@@ -7,6 +7,7 @@ import { chooseMailBody } from '../mail/htmlText.js';
 
 export const BODY_HEAD_CHARS = 1500;
 export const BODY_HEAD_ENGINEER_CHARS = 500;
+export const BODY_HEAD_MULTI_ENGINEER_CHARS = 12000; // 複数人が載ったメールは、後ろの人の経歴も読めるように長く残す
 const MAX_LINE_CHARS = 30_000_000;
 
 interface ThreadMessage {
@@ -160,6 +161,11 @@ export function latestBody(th: Thread): string | null {
   return plain === null && html === null ? null : chooseMailBody(plain, html);
 }
 
+const engineerCount = (row: Record<string, unknown>): number => {
+  const list = (row.extraction as { engineers?: unknown } | null | undefined)?.engineers;
+  return Array.isArray(list) ? list.length : 0;
+};
+
 export function fixRunDir(runDir: string, transcriptDir: string): BodyFixResult {
   const { threads, transcripts } = collectThreads(transcriptDir);
   const result: BodyFixResult = { rows: 0, replaced: 0, notFound: 0, skippedLinkOnly: 0, skippedBySubject: 0, transcripts };
@@ -196,7 +202,7 @@ export function fixRunDir(runDir: string, transcriptDir: string): BodyFixResult 
         result.skippedLinkOnly++;
         return line;
       }
-      row.bodyHead = body.slice(0, row.kind === 'engineer' ? BODY_HEAD_ENGINEER_CHARS : BODY_HEAD_CHARS);
+      row.bodyHead = body.slice(0, row.kind === 'engineer' ? (engineerCount(row) > 1 ? BODY_HEAD_MULTI_ENGINEER_CHARS : BODY_HEAD_ENGINEER_CHARS) : BODY_HEAD_CHARS);
       result.replaced++;
       changed = true;
       return JSON.stringify(row);

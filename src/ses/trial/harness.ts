@@ -36,6 +36,7 @@ import { rosterEngineersFromValues, skillSheetText } from '../proper/roster.js';
 import { groupSimilarEngineers } from '../proper/group.js';
 import { planFanout, type PendingPair, type JudgedRow } from './fanout.js';
 import { planSalesUpdate, maxNoOf, salesPriorityOf, salesRowOf, staffListValues, staffFilterFormula, staffTabName, summaryValues, jstLabel, closedStateOf, expiredIdsOf, closedKeyOf, closedByMail, mailRefOf, projectIdOf, isClosingStatus, SALES_EXPIRED_TAB, SALES_COLUMNS, SALES_CLOSED_STATUS, type ClosedState } from '../proper/salesList.js';
+import { engineerSections } from '../external/engineerSection.js';
 import { bodyHeadShortPct, quoteMissingPct, type GapJudgment } from './bodyHeadGap.js';
 import { buildEngineer, type RawEngineer } from '../extract.js';
 import { dedupeEngineers } from '../store.js';
@@ -354,13 +355,14 @@ function externalEngineers(lookbackDays = extEngineerLookbackDays(), dedupe = tr
       id: `sesmail_${r.messageId}`, from: r.from ?? '', to: '', cc: '', subject: r.subject ?? '', body: r.bodyHead ?? '',
       messageIdHeader: '', references: '', receivedAt: new Date(r.receivedAt), attachments: [], sheetLinks: [],
     } as SesRawMail;
+    const sections = engineerSections(r.bodyHead ?? '', raws.map((x) => ({ displayName: x.displayName ?? '', station: x.nearestStation || x.residence || '', age: x.age ?? null })));
     raws.forEach((raw0, i) => {
       try {
         const raw = fillAgent(raw0 as AgentFields, r.from, agentIndex) as RawEngineer;
         const e = buildEngineer(raw, mail, i, null);
         e.replyTarget = { from: r.from ?? '', to: '', cc: '', subject: r.subject ?? '', messageId: '', references: '' };
         built.push(e);
-        bodyOf.set(e.id, r.bodyHead ?? '');
+        bodyOf.set(e.id, sections[i]);
         mailOf.set(e.id, { subject: r.subject ?? '' });
       } catch {
         // 欄がずれた1件は飛ばす

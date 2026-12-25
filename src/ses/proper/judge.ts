@@ -304,7 +304,7 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
   for (const r of requirements) {
     const name = r.requirement.trim();
     if (!name) continue;
-    if (isFragmentRequirement(name, quotes)) continue;
+    if (isFragmentRequirement(name, quotes) && !isSoftSkillRequirement(name)) continue;
     const kind: RequirementKind = r.kind ?? (/^尚可/.test(name) ? '尚可' : '必須');
     const optional = kind === '尚可';
     const label = optional && !/^尚可/.test(name) ? `尚可: ${name}` : name;

@@ -161,6 +161,7 @@ import { rowToProperEngineer, properLabelOf, PROPER_MASTER_COLUMNS } from '../pr
 import { readRawAttachments, rawMimeOf, attachmentMaterial, pdfBufferToText, ATTACH_TEXT_MAX } from '../trial/rawAttach.js';
 import { bodyHeadShortPct, quoteMissingPct } from '../trial/bodyHeadGap.js';
 import { fixRunDir } from '../trial/bodyFix.js';
+import { engineerSections } from '../external/engineerSection.js';
 import { windowsOf } from '../trial/windows.js';
 import { fixListRows, hourGroups, internalDateOfId, knownIdsOf, listQueryOf } from '../trial/listHours.js';
 import { planLabelSheet, packLabelElements, exportCli } from './labelSheet.js';
@@ -4069,6 +4070,11 @@ async function properJudgeChecks(): Promise<void> {
   ], concerns: ['コミュニケーション・主体性の確認', '主体的に設計を進めた範囲の確認', '勤怠に不安があるとの記載を確認'] }), profile, { requiredSkills: ['Oracle', '主体性'] });
   check('ソフトスキルの確認だけを書いた懸念は、機械が足す確認の行と重ねず、中身のある懸念は残す',
     softDup.concerns.length === 3 && !softDup.concerns.includes('コミュニケーション・主体性の確認') && softDup.concerns[2].startsWith('主体性は経歴では判断できない'), JSON.stringify(softDup.concerns));
+  const softShort = verifyJudgment(raw({ requirements: [
+    { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
+    { requirement: '主体性', kind: '必須', quote: '主体性がある方', status: 'unmet', evidence: '', note: '' },
+  ] }), profile, { requiredSkills: ['Oracle', '主体性'] });
+  check('短いソフトスキルの語（主体性）は断片として捨てず、確認事項に回す', softShort.concerns.some((c) => c.startsWith('主体性は経歴では')), JSON.stringify(softShort.concerns));
   check('外部マッチ: ソフトスキルだけが確かめられない組は外れず、技術の必須が無い組は今までどおり外れる',
     extPriorityOf(softOnly) === SALES_PRIORITIES.a &&
     extPriorityOf({ ...softOnly, checks: [...(softOnly.checks ?? []), { kind: '必須', requirement: 'Java', quote: 'Java', status: 'unmet' }] }) === null);
@@ -5711,6 +5717,32 @@ function minimalTextPdf(text: string): Buffer {
   return Buffer.from(out, 'latin1');
 }
 
+// 1通に複数の要員が載ったメールから本人の部分だけを切り出す（作り物のデータだけ）
+function engineerSectionChecks(): void {
+  section('外部マッチ: 複数人のメールから本人の部分を切り出す');
+  const body = [
+    '下記要員をご紹介します。', '',
+    'A.B 50万 1月〜 / Java / 30歳＠架空台', 'C.D 60万 1月〜 / PHP / 41歳＠見本町', '',
+    'A.B', '==========', '氏　名：A.B（30歳）', '最寄り：架空台駅', '経歴：Javaの開発', '※C.D見本町駅と体制必須', '',
+    '【氏名】CD（41歳/男性）', '【最寄】見本町駅', '【経歴】PHPの開発', '',
+    '■氏 名：E・F＜25歳＞', '■最 寄：例示駅', '■経歴：監視',
+  ].join('\n');
+  const people = [
+    { displayName: 'A.B.', station: '仮想線 架空台駅', age: 30 },
+    { displayName: 'C.D', station: '見本町駅', age: 41 },
+    { displayName: 'E.F.', station: '例示駅', age: 25 },
+    { displayName: 'X.Y.', station: '不在駅', age: 50 },
+  ];
+  const [ab, cd, ef, xy] = engineerSections(body, people);
+  check('冒頭の一覧の行でなく、本人の経歴が書かれた部分を切り出す', ab.includes('Javaの開発') && !ab.includes('PHP') && cd.includes('PHPの開発') && !cd.includes('Java'), JSON.stringify([ab, cd]));
+  check('「E・F」の書き方も拾い、最後の人の部分は後ろまで', ef.includes('監視') && !ef.includes('PHP'), JSON.stringify(ef));
+  check('見つからない人は空文字（別の人の経歴を渡さない）', xy === '');
+  check('1人だけのメールは本文をそのまま', engineerSections(body, [people[0]])[0] === body);
+  const noName = engineerSections('【年齢】61歳\n【最寄】架空台駅\n運用の経験\n\n【年齢】58歳\n【最寄】見本町駅\n開発の経験', [
+    { displayName: 'S.T.', station: '架空台駅', age: 61 }, { displayName: 'T.R.', station: '見本町駅', age: 58 }]);
+  check('名前の欄が無いメールは、年齢と駅で切り出す', noName[0].includes('運用') && !noName[0].includes('開発') && noName[1].includes('開発') && !noName[1].includes('運用'), JSON.stringify(noName));
+}
+
 // 試運転の bodyFix: 作業記録の get_thread の結果から bodyHead を機械で差し替える（作り物のデータだけ）
 function bodyFixChecks(): void {
   const dir = mkdtempSync(join(tmpdir(), 'ses-bodyfix-'));
@@ -6625,6 +6657,7 @@ async function main(): Promise<void> {
     await securityAuditRound11Checks();
     securityAuditRound12Checks();
     labelStoreChecks();
+    engineerSectionChecks();
     bodyFixChecks();
     bodyFixMessageChecks();
     trialWindowsChecks();
