@@ -501,6 +501,14 @@ function techNamesInChecks(): void {
   check('「Java5年以上」「Java 5年以上」で Java を読む', techNamesIn('Java5年以上').includes('Java') && techNamesIn('Java 5年以上').includes('Java'));
   check('「PHP3ヶ月」「Python1.5年」でも読む', techNamesIn('PHP3ヶ月').includes('PHP') && techNamesIn('Python1.5年').includes('Python'));
   check('版番号（後ろが年・月でない数字）は今までどおり一致しない', !techNamesIn('Java8').includes('Java') && !techNamesIn('Windows10').includes('Windows'));
+  const has = (text: string, name: string): boolean => techNamesIn(text).includes(name);
+  check('空白だけで区切った技術名を読む（SAP ABAP・Oracle Java・改行の並び）',
+    has('Java・SAP ABAPの両方に対応', 'ABAP') && has('Oracle Java', 'Java') && has('PHP Laravel\nMySQL', 'Laravel') && has('PHP Laravel\nMySQL', 'MySQL'));
+  check('長い名前の一部は読まない（React Native・Java Script・SQL Server）',
+    !has('React Native', 'React') && !has('Java Script', 'Java') && !has('SQL Server', 'SQL'));
+  check('長い名前と別に書かれていれば読む（React Native と React）', has('AWS React Native / Vue React TypeScript', 'React'));
+  check('空白のあとの版番号と、短い英単語（Go to）は今までどおり読まない', !has('Java 8', 'Java') && !has('Go to Market', 'Go'));
+  check('根拠の照合: 要件 ABAP に「SAP ABAP」の記載が当たる', evidenceMentionsTech('ABAP', 'Java・SAP ABAPの両方に対応可能'));
 }
 
 function impliesChecks(): void {
