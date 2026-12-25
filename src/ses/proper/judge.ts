@@ -191,11 +191,14 @@ export function isGenericRequirement(label: string): boolean {
 // 人柄・姿勢・勤怠などのソフトスキル。経歴には書かれないのが普通なので、確かめられなくても経験不足とはみなさず、面談などでの確認に回す。
 // 語学・リーダーやマネジメントの経験・技術名を含む要件は、経歴で判断できるので対象外
 const SOFT_SKILL = /コミュニケーション|コミュ力|報連相|報告[・、]?連絡|協調|チームワーク|主体[的性]|自主[的性]|自走|積極|責任感|前向き|意欲|熱意|やる気|向上心|好奇心|マナー|勤怠|健康|体調|安定(?:した)?(?:就業|稼働)|人柄|人物面|素直|真面目|誠実|柔軟|キャッチアップ|指示の?理解|抵抗(?:が|の)?(?:無|な)|明る[いく]|調整力|論理的思考/;
-const NOT_SOFT_SKILL = /英語|日本語|中国語|韓国語|語学|TOEIC|JLPT|N[1-3](?!\d)|リーダー|マネジメント|(?<![A-Za-z])(?:PM|PMO|PL|SL)(?![A-Za-z])|経験|実務|開発|設計|構築|運用|保守/i;
+const NOT_SOFT_SKILL = /英語|日本語|中国語|韓国語|語学|TOEIC|JLPT|N[1-3](?!\d)|リーダー|マネジメント|(?<![A-Za-z])(?:PM|PMO|PL|SL)(?![A-Za-z])|経験|実務|実績|開発|設計|構築|運用|保守|試験|テスト/i;
 export function isSoftSkillRequirement(label: string): boolean {
   const text = label.normalize('NFKC');
   return SOFT_SKILL.test(text) && !NOT_SOFT_SKILL.test(text) && techNamesIn(text).length === 0;
 }
+
+// ソフトスキルを確かめる、とだけ書いた懸念（「コミュニケーション・主体性の確認」）。機械が足す確認の1行と重なる
+const SOFT_CONFIRM_ONLY = new RegExp(`^(?:(?:${SOFT_SKILL.source})(?:スキル|能力|力|性|さ)?|[・、,/と]|(?:の)?(?:有無|程度|レベル)|(?:の|を|が|は)?(?:要)?確認(?:が必要|する|したい)?|[。\\s])+$`);
 
 // 優先度・除外の判断に使う必須（確かめられなかったソフトスキルは除く）
 export function requiredChecks(checks: RequirementCheck[] | undefined): RequirementCheck[] {
@@ -384,7 +387,10 @@ export function verifyJudgment(raw: RawProperJudgment, profile: string, project:
     met.push(`${label}${status === 'close' ? '（近い経験）' : ''} ← ${ev}`);
     if (status === 'close') gaps.push(shortYears !== null ? `${label}（経歴は約${shortYears.toFixed(1)}年）` : `${label}（近い経験のみ）`);
   }
-  if (softNames.length > 0) concerns.push(`${softNames.join('、')}は経歴では判断できないため、面談などで確認する`);
+  if (softNames.length > 0) {
+    const rest = concerns.filter((c) => !(/確認/.test(c) && SOFT_CONFIRM_ONLY.test(c.normalize('NFKC'))));
+    concerns.splice(0, concerns.length, ...rest, `${softNames.join('、')}は経歴では判断できないため、面談などで確認する`);
+  }
   if (weak > 0) concerns.push(`近い経験とされた${weak}件は根拠に技術の記載が無いため、満たさない扱いにしました`);
   if (unverified > 0) reviewNotes.push(`AIが根拠に挙げた記載のうち${unverified}件が経歴に見当たらないため、満たさない扱いにしました`);
   const truncated = project.requiredSkills.filter(isTruncatedRequirement);

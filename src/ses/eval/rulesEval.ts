@@ -4054,7 +4054,7 @@ async function properJudgeChecks(): Promise<void> {
   check('技術名を取り出せない要件（コミュニケーション能力）の unmet はそのまま', soft.checks?.[0]?.status === 'unmet', JSON.stringify(soft.checks?.[0]));
   check('ソフトスキルの見分け: 人柄・姿勢・勤怠は対象、語学・リーダー経験・技術は対象外',
     ['コミュニケーション能力', '報連相', '勤怠良好', '変化への柔軟な対応', 'ビジネスマナー', '主体性のある方', '新技術へのキャッチアップ意欲'].every(isSoftSkillRequirement) &&
-    !['英語コミュニケーション(TOEIC800相当)', 'リーダー経験・調整力', '強化学習(PPO)', 'Javaでの自走力', '運用保守', '関係者との調整経験'].some(isSoftSkillRequirement));
+    !['英語コミュニケーション(TOEIC800相当)', 'リーダー経験・調整力', '強化学習(PPO)', 'Javaでの自走力', '運用保守', '関係者との調整経験', '結合試験を主体的に推進できること'].some(isSoftSkillRequirement));
   const softOnly = verifyJudgment(raw({ requirements: [
     { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
     { requirement: 'コミュニケーション能力', kind: '必須', quote: 'コミュニケーション能力', status: 'unmet', evidence: '', note: '記載なし' },
@@ -4062,6 +4062,12 @@ async function properJudgeChecks(): Promise<void> {
   ] }), profile, { requiredSkills: ['Oracle', 'コミュニケーション能力', '主体性'] });
   check('確かめられないソフトスキルは推奨を下げず、足りない点でなく確認事項に回す',
     softOnly.verdict === 'recommend' && softOnly.gaps.length === 0 && softOnly.reviewNotes.length === 0 && softOnly.concerns.some((c) => c.includes('コミュニケーション能力、主体性は経歴では判断できない')), JSON.stringify(softOnly));
+  const softDup = verifyJudgment(raw({ requirements: [
+    { requirement: 'Oracle', kind: '必須', status: 'met', evidence: 'Oracle DB上でのデータ作成、削除対応', note: '' },
+    { requirement: '主体性', kind: '必須', status: 'unmet', evidence: '', note: '' },
+  ], concerns: ['コミュニケーション・主体性の確認', '主体的に設計を進めた範囲の確認', '勤怠に不安があるとの記載を確認'] }), profile, { requiredSkills: ['Oracle', '主体性'] });
+  check('ソフトスキルの確認だけを書いた懸念は、機械が足す確認の行と重ねず、中身のある懸念は残す',
+    softDup.concerns.length === 3 && !softDup.concerns.includes('コミュニケーション・主体性の確認') && softDup.concerns[2].startsWith('主体性は経歴では判断できない'), JSON.stringify(softDup.concerns));
   check('外部マッチ: ソフトスキルだけが確かめられない組は外れず、技術の必須が無い組は今までどおり外れる',
     extPriorityOf(softOnly) === SALES_PRIORITIES.a &&
     extPriorityOf({ ...softOnly, checks: [...(softOnly.checks ?? []), { kind: '必須', requirement: 'Java', quote: 'Java', status: 'unmet' }] }) === null);
